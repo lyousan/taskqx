@@ -6,9 +6,9 @@ import re
 
 from .errors import ValidationError
 
-_VALID_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_VALID_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 MAX_NAME_LENGTH = 128
-_LEGACY_NAME = re.compile(r"^[A-Za-z0-9._-]+$")
+_LEGACY_NAME = re.compile(r"^[A-Za-z0-9._:-]+$")
 LEGACY_MAX_NAME_LENGTH = 255
 
 
@@ -27,9 +27,9 @@ def validate_persistent_name(
         or not value
         or len(value) > maximum
         or pattern.fullmatch(value) is None
-        or set(value) <= {".", "-"}
+        or set(value) <= {".", "-", ":"}
     ):
         expression = (
-            "[A-Za-z0-9._-]+" if allow_legacy else "[A-Za-z0-9][A-Za-z0-9._-]{0,127}"
+            "[A-Za-z0-9._:-]+" if allow_legacy else "[A-Za-z0-9][A-Za-z0-9._:-]{0,127}"
         )
         raise ValidationError(f"{label} 必须匹配 {expression} 且长度不超过 {maximum}")

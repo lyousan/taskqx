@@ -69,11 +69,11 @@ workflow/parent lineage，供 `list_message_summaries()` 和 TUI 查询；之后
 新消息 hash 格式为：
 
 ```text
-<namespace>:queue:{<queue>}:message:<message_id>
+<namespace>:queue:<queue>:message:<message_id>
 ```
 
 同时使用 `<namespace>:queues` queue catalog、`<namespace>:message-index` 全局只读定位索引，
-以及 `<namespace>:queue:{<queue>}:retention` ACK tombstone cleanup index。v0.7 在运行时不会自动扫描或
+以及 `<namespace>:queue:<queue>:retention` ACK tombstone cleanup index。v0.7 在运行时不会自动扫描或
 迁移 namespace。
 
 1. 停止**所有**使用该 namespace 的 producer、Worker、scheduler 和交互运维进程。

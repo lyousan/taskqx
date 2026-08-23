@@ -36,10 +36,10 @@ from taskqx.submission.base import PreparedSubmission
 
 class _Keyspace:
     def _message_key(self, queue: str, message_id: str) -> str:
-        return f"ns:queue:{{{queue}}}:message:{message_id}"
+        return f"ns:queue:{queue}:message:{message_id}"
 
     def _queue_key(self, queue: str, kind: str) -> str:
-        return f"ns:queue:{{{queue}}}:{kind}"
+        return f"ns:queue:{queue}:{kind}"
 
     def _message_index_key(self) -> str:
         return "ns:message-index"
@@ -92,13 +92,13 @@ def test_submission_call_layouts_match_lua_keys_and_argv() -> None:
     assert single.script == SUBMIT
     assert single.keys == (
         "dedup",
-        "ns:queue:{jobs}:message:m1",
-        "ns:queue:{jobs}:stream",
-        "ns:queue:{jobs}:expiry",
-        "ns:queue:{jobs}:eq",
-        "ns:queue:{jobs}:stats",
-        "ns:queue:{jobs}:ready",
-        "ns:queue:{jobs}:delayed",
+        "ns:queue:jobs:message:m1",
+        "ns:queue:jobs:stream",
+        "ns:queue:jobs:expiry",
+        "ns:queue:jobs:eq",
+        "ns:queue:jobs:stats",
+        "ns:queue:jobs:ready",
+        "ns:queue:jobs:delayed",
     )
     assert single.args == (
         "dedup",
@@ -139,12 +139,12 @@ def test_delivery_and_maintenance_call_layouts_match_lua() -> None:
     )
     assert claim.script == CLAIM
     assert claim.keys == (
-        "ns:queue:{jobs}:message:m1",
-        "ns:queue:{jobs}:leases",
-        "ns:queue:{jobs}:eq",
-        "ns:queue:{jobs}:expiry",
-        "ns:queue:{jobs}:stream",
-        "ns:queue:{jobs}:ready",
+        "ns:queue:jobs:message:m1",
+        "ns:queue:jobs:leases",
+        "ns:queue:jobs:eq",
+        "ns:queue:jobs:expiry",
+        "ns:queue:jobs:stream",
+        "ns:queue:jobs:ready",
     )
     assert claim.args == ("10", "m1", "c", "d", "t", "20", "taskqx", "1-0")
     finish = finish_call(
@@ -163,8 +163,8 @@ def test_delivery_and_maintenance_call_layouts_match_lua() -> None:
     )
     assert finish.script == FINISH and len(finish.keys) == 10
     assert (
-        finish.keys[0] == "ns:queue:{jobs}:message:m1"
-        and finish.keys[-1] == "ns:queue:{jobs}:retention"
+        finish.keys[0] == "ns:queue:jobs:message:m1"
+        and finish.keys[-1] == "ns:queue:jobs:retention"
     )
     assert finish.args == (
         "retry",
@@ -212,7 +212,7 @@ def test_delivery_and_maintenance_call_layouts_match_lua() -> None:
     )
     cleanup = cleanup_acked_call(backend, queue="jobs", message_id="m1", now=10)
     assert cleanup.script == CLEANUP_ACKED
-    assert cleanup.keys == ("ns:queue:{jobs}:message:m1", "ns:queue:{jobs}:retention")
+    assert cleanup.keys == ("ns:queue:jobs:message:m1", "ns:queue:jobs:retention")
     assert cleanup.args == ("10", "m1")
 
 
@@ -234,14 +234,14 @@ def test_replay_call_layouts_preserve_dedup_key_positions() -> None:
     )
     assert dlq.script == REPLAY_DEAD_LETTER
     assert dlq.keys == (
-        "ns:queue:{jobs}:message:m1",
-        "ns:queue:{jobs}:dlq",
-        "ns:queue:{repairs}:stream",
-        "ns:queue:{repairs}:expiry",
-        "ns:queue:{repairs}:ready",
+        "ns:queue:jobs:message:m1",
+        "ns:queue:jobs:dlq",
+        "ns:queue:repairs:stream",
+        "ns:queue:repairs:expiry",
+        "ns:queue:repairs:ready",
         "old",
         "new",
-        "ns:queue:{repairs}:message:m1",
+        "ns:queue:repairs:message:m1",
         "ns:message-index",
     )
     assert dlq.args == ("m1", "encoded", "repairs", "0", "0", "10", "0", "60")
@@ -258,9 +258,9 @@ def test_replay_call_layouts_preserve_dedup_key_positions() -> None:
         keep=True,
         replacement_ttl=60,
     )
-    assert eq.script == REPLAY_EXPIRED and eq.keys[1] == "ns:queue:{jobs}:eq"
+    assert eq.script == REPLAY_EXPIRED and eq.keys[1] == "ns:queue:jobs:eq"
     assert eq.keys[-2:] == (
-        "ns:queue:{repairs}:message:m1",
+        "ns:queue:repairs:message:m1",
         "ns:message-index",
     )
     assert eq.args == ("m1", "encoded", "0", "10", "1", "60", "repairs")

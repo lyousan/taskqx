@@ -173,7 +173,7 @@ class RedisAdmin:
         message_ids = {
             _as_text(raw_key).rsplit(":", 1)[-1]
             async for raw_key in self._broker._redis.scan_iter(
-                match=f"{self._broker._namespace}:queue:{{{queue}}}:message:*"
+                match=f"{self._broker._namespace}:queue:{queue}:message:*"
             )
         }
         dedup_keys: list[str] = []

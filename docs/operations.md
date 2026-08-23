@@ -119,7 +119,7 @@ CLI 默认只读且会隐藏 payload。`taskqx dlq replay ... --yes` 是显式�
 
 ## Redis v0.7 keyspace 迁移
 
-Redis message hash 现为 `<namespace>:queue:{<queue>}:message:<message_id>`；queue catalog、
+Redis message hash 现为 `<namespace>:queue:<queue>:message:<message_id>`；queue catalog、
 全局只读 `message-index` 与 queue-local retention zset 配合按 queue 维护。迁移前停止生产者、
 Worker 和 scheduler，备份整个 namespace，先执行 dry-run：
 

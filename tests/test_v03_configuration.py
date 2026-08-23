@@ -302,8 +302,12 @@ def test_broker_event_constructor_remains_v02_compatible() -> None:
 
 
 def test_names_and_serializer_errors_are_explicit() -> None:
-    for value in (".", "-", "a" * 129, "bad:name", "bad name"):
+    validate_persistent_name("aa:bb", label="queue")
+    validate_persistent_name("aa:bb", label="queue", allow_legacy=True)
+    for value in (".", "-", "a" * 129, "bad name"):
         with pytest.raises(ValidationError):
             validate_persistent_name(value, label="queue")
+    with pytest.raises(ValidationError):
+        validate_persistent_name(":", label="queue", allow_legacy=True)
     with pytest.raises(SerializerUnavailableError):
         SerializerRegistry().resolve("json", "99")

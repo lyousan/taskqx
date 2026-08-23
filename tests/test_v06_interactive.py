@@ -554,7 +554,7 @@ async def test_redis_namespace_discovery_uses_schema_markers() -> None:
             assert match == "*:meta:schema_version"
             yield "alpha:meta:schema_version"
             yield b"beta:meta:schema_version"
-            yield "alpha:queue:{jobs}:stream"
+            yield "alpha:queue:jobs:stream"
 
     broker = RedisBroker(ScanRedis(), namespace="current")
     assert await broker.list_namespaces() == ("alpha", "beta")
@@ -582,7 +582,7 @@ async def test_redis_queue_listing_uses_persisted_catalog() -> None:
             return {"emails"}
         async def hgetall(self, key: str) -> dict[str, str]:
             self.stats_reads += 1
-            assert key == "current:queue:{emails}:stats"
+            assert key == "current:queue:emails:stats"
             return {"submitted_total": "1"}
 
         async def zcard(self, key: str) -> int:
@@ -613,16 +613,16 @@ async def test_redis_message_summary_uses_metadata_fields_only() -> None:
             self, *, cursor: int, match: str, count: int
         ) -> tuple[int, list[str]]:
             assert cursor == 0
-            assert match == "current:queue:{emails}:message:*"
+            assert match == "current:queue:emails:message:*"
             assert count >= 10
             return 0, [
-                "current:queue:{emails}:message:message-1",
-                "current:queue:{emails}:message:message-1",
+                "current:queue:emails:message:message-1",
+                "current:queue:emails:message:message-1",
             ]
 
         async def hmget(self, key: str, fields: tuple[str, ...]) -> list[str | None]:
             self.metadata_reads += 1
-            assert key == "current:queue:{emails}:message:message-1"
+            assert key == "current:queue:emails:message:message-1"
             assert "envelope" not in fields
             values = {
                 "queue": "emails",

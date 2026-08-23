@@ -550,17 +550,17 @@ class BackendCapabilities:
 假设 namespace 为 `taskqx`，队列为 `crawl.fetch`：
 
 ```text
-taskqx:queue:{crawl.fetch}:stream
-taskqx:queue:{crawl.fetch}:state
-taskqx:queue:{crawl.fetch}:leases
-taskqx:queue:{crawl.fetch}:expiry
-taskqx:queue:{crawl.fetch}:dlq
-taskqx:queue:{crawl.fetch}:eq
-taskqx:queue:{crawl.fetch}:stats
+taskqx:queue:crawl.fetch:stream
+taskqx:queue:crawl.fetch:state
+taskqx:queue:crawl.fetch:leases
+taskqx:queue:crawl.fetch:expiry
+taskqx:queue:crawl.fetch:dlq
+taskqx:queue:crawl.fetch:eq
+taskqx:queue:crawl.fetch:stats
 taskqx:dedup:{scope-hash}:key-hash
 ```
 
-实际 key 需统一编码，避免特殊字符、Redis Cluster hash slot 问题和命名冲突。
+实际 key 直接保留合法 queue 名称并使用固定分段，避免命名冲突；当前 backend 仅支持 standalone。
 
 #### Redis Backend 关键约束
 
@@ -947,7 +947,7 @@ otel = ["opentelemetry-api>=1.0"]
 - 优雅关闭和 lease heartbeat；
 - 更丰富的 retry policy；
 - OpenTelemetry 集成；
-- Redis Cluster 与更严格的 key slot 策略；
+- 通过独立 backend 提供 Redis Sentinel / Cluster 与对应 key-slot 策略；
 - CLI（inspect、DLQ list/replay/purge）。
 
 ### v0.3.0：扩展能力

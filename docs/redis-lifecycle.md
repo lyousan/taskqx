@@ -7,13 +7,13 @@
 以 `crawl.fetch` 为例：
 
 ```text
-taskqx:queue:{crawl.fetch}:stream
-taskqx:queue:{crawl.fetch}:state
-taskqx:queue:{crawl.fetch}:leases
-taskqx:queue:{crawl.fetch}:expiry
-taskqx:queue:{crawl.fetch}:dlq
-taskqx:queue:{crawl.fetch}:eq
-taskqx:queue:{crawl.fetch}:stats
+taskqx:queue:crawl.fetch:stream
+taskqx:queue:crawl.fetch:state
+taskqx:queue:crawl.fetch:leases
+taskqx:queue:crawl.fetch:expiry
+taskqx:queue:crawl.fetch:dlq
+taskqx:queue:crawl.fetch:eq
+taskqx:queue:crawl.fetch:stats
 ```
 
 | Key | 类型 | 作用 |
@@ -150,6 +150,7 @@ lease reclaim 的优先级：
 
 `extend_lease()` 同样校验 token，并且新的 `lease_until` 不得晚于 `expires_at`。
 
-## Redis Cluster
+## Redis 部署模式
 
-v0.1 目标为 Redis standalone / Sentinel。精确 dedup 的 key 与 queue key 在 Redis Cluster 下可能不在同一 hash slot，不能承诺跨 slot Lua 原子提交。Redis Cluster 的 key-slot 设计和语义保证属于 v0.2。
+当前 Redis backend 仅支持 standalone。Sentinel 与 Cluster 的连接、故障转移、key-slot
+设计和语义保证后续如有需求将通过不同 backend 提供。

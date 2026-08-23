@@ -193,7 +193,7 @@ TUI 使用成熟的 [Textual](https://textual.textualize.io/) 实现：health �
 和 payload 大小上限。配置优先级固定为：单次 `submit()`/`worker()` 参数 > queue
 配置 > broker 默认值。`submission_stores` 与 `queue_submission_profiles` 可将不同
 队列路由到不同的 `SubmissionStore`；通过 `submission_capabilities(queue)` 查询实际
-能力。queue、namespace 和 profile 统一使用 `[A-Za-z0-9][A-Za-z0-9._-]{0,127}`，且
+能力。queue、namespace 和 profile 统一使用 `[A-Za-z0-9][A-Za-z0-9._:-]{0,127}`，且
 不能是只有 `.` 或 `-` 的名称。
 
 可注入 `EventSink` 和 `MetricsSink` 获取标准生命周期事件和指标；事件包含

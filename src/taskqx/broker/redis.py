@@ -100,7 +100,7 @@ class RedisBroker:
     """使用 Redis Lua 原子迁移实现的异步 v0.1 backend。
 
     默认命名空间为 ``taskqx``。每个 broker 应使用独立 namespace，便于隔离测试
-    或不同业务。当前目标是 Redis standalone / Sentinel，不承诺 Redis Cluster 跨槽事务。
+    或不同业务。当前仅支持 Redis standalone；Sentinel 和 Cluster 将由独立 backend 提供。
     """
 
     capabilities = BackendCapabilities(
@@ -216,10 +216,10 @@ class RedisBroker:
         return cls(Redis.from_url(url, decode_responses=True), **kwargs)
 
     def _queue_key(self, queue: str, kind: str) -> str:
-        return f"{self._namespace}:queue:{{{queue}}}:{kind}"
+        return f"{self._namespace}:queue:{queue}:{kind}"
 
     def _message_key(self, queue: str, message_id: str) -> str:
-        return f"{self._namespace}:queue:{{{queue}}}:message:{message_id}"
+        return f"{self._namespace}:queue:{queue}:message:{message_id}"
 
     def _legacy_message_key(self, message_id: str) -> str:
         return f"{self._namespace}:message:{message_id}"
@@ -264,7 +264,7 @@ class RedisBroker:
         return f"{self._namespace}:meta:schema_version"
 
     def _dedup_key(self, scope: str, key: str) -> str:
-        """以固定长度摘要构造 dedup key，隔离特殊字符与 Cluster hash tag。"""
+        """以固定长度摘要构造 dedup key，隔离特殊字符与分隔符。"""
 
         scope_hash = hashlib.sha256(scope.encode()).hexdigest()
         key_hash = hashlib.sha256(key.encode()).hexdigest()
@@ -727,8 +727,8 @@ class RedisBroker:
         if catalog:
             return catalog
         queues: set[str] = set()
-        prefix = f"{self._namespace}:queue:{{"
-        suffix = "}:stats"
+        prefix = f"{self._namespace}:queue:"
+        suffix = ":stats"
         async for raw_key in self._redis.scan_iter(
             match=f"{self._namespace}:queue:*:stats"
         ):
@@ -997,7 +997,7 @@ class RedisBroker:
         while len(items) < limit:
             scan_cursor, keys = await self._redis.scan(
                 cursor=scan_cursor,
-                match=f"{self._namespace}:queue:{{{queue}}}:message:*",
+                match=f"{self._namespace}:queue:{queue}:message:*",
                 count=max(10, limit * 2),
             )
             for key in keys:
@@ -1047,7 +1047,7 @@ class RedisBroker:
         while len(items) < limit:
             scan_cursor, keys = await self._redis.scan(
                 cursor=scan_cursor,
-                match=f"{self._namespace}:queue:{{{queue}}}:message:*",
+                match=f"{self._namespace}:queue:{queue}:message:*",
                 count=max(10, limit * 2),
             )
             for key in keys:
@@ -1173,8 +1173,8 @@ class RedisBroker:
         missing_dynamic_groups: list[str] = []
         unavailable: list[str] = []
         try:
-            stream_suffix = "}:stream"
-            stream_prefix = f"{self._namespace}:queue:{{"
+            stream_suffix = ":stream"
+            stream_prefix = f"{self._namespace}:queue:"
             queues = set(self._queues)
             async for raw_key in self._redis.scan_iter(
                 match=f"{self._namespace}:queue:*:stream"
@@ -1227,7 +1227,7 @@ class RedisBroker:
         legacy_messages = 0
         try:
             for pattern in (
-                f"{self._namespace}:queue:{{*}}:message:*",
+                f"{self._namespace}:queue:*:message:*",
                 f"{self._namespace}:message:*",
             ):
                 async for raw_key in self._redis.scan_iter(match=pattern):
@@ -1345,7 +1345,7 @@ class RedisBroker:
         )
         message_fields: dict[str, Any] = {}
         async for raw_key in self._redis.scan_iter(
-            match=f"{self._namespace}:queue:{{{queue}}}:message:*"
+            match=f"{self._namespace}:queue:{queue}:message:*"
         ):
             fields = await self._redis.hgetall(raw_key)
             message_id = _as_text(raw_key).rsplit(":", 1)[-1]

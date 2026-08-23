@@ -33,10 +33,10 @@ class _RedisStoreBackend:
             raise BrokerClosedError("broker 已关闭")
 
     def _queue_key(self, queue: str, kind: str) -> str:
-        return f"{self._namespace}:queue:{{{queue}}}:{kind}"
+        return f"{self._namespace}:queue:{queue}:{kind}"
 
     def _message_key(self, queue: str, message_id: str) -> str:
-        return f"{self._namespace}:queue:{{{queue}}}:message:{message_id}"
+        return f"{self._namespace}:queue:{queue}:message:{message_id}"
 
     def _dedup_key(self, scope: str, key: str) -> str:
         return f"{self._namespace}:dedup:{hashlib.sha256(scope.encode()).hexdigest()}:{hashlib.sha256(key.encode()).hexdigest()}"

@@ -84,6 +84,23 @@ async def redis_now(broker: RedisBroker):
 
 
 @pytest.mark.asyncio
+async def test_colon_queue_uses_plain_redis_keys(broker: RedisBroker) -> None:
+    submitted = await broker.submit(queue="aa:bb", payload={})
+
+    message_key = broker._message_key("aa:bb", submitted.message_id)
+    assert message_key == (
+        f"{broker._namespace}:queue:aa:bb:message:{submitted.message_id}"
+    )
+    assert await broker._redis.exists(message_key)
+    assert not [
+        key
+        async for key in broker._redis.scan_iter(
+            match=f"{broker._namespace}:queue:*{{*}}*"
+        )
+    ]
+
+
+@pytest.mark.asyncio
 async def test_submit_dedup_retry_ack_and_stats(broker: RedisBroker) -> None:
     """验证精确去重、立即重试和确认统计。"""
 

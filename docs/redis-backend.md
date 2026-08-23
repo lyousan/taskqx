@@ -1,7 +1,7 @@
 # Redis backend（v0.3）
 
-`RedisBroker` 面向 Redis standalone / Sentinel，使用 `redis.asyncio`。每个逻辑
-队列拥有一个 Stream 和固定 Consumer Group：消费者以 `XREADGROUP` 领取新消息；
+`RedisBroker` 当前仅面向 Redis standalone，使用 `redis.asyncio`。Sentinel 与 Cluster
+后续如有需求将通过不同 backend 提供。每个逻辑队列拥有一个 Stream 和固定 Consumer Group：消费者以 `XREADGROUP` 领取新消息；
 当前 Stream entry ID 仅是投递记录，业务身份始终是稳定的 `message_id`。
 
 提交、ACK、Retry、Reject 通过 Lua 同时更新消息状态、Stream/PEL、租约索引、过期
@@ -27,14 +27,15 @@ Stream；旧 entry ID 不能再 claim，防止进程在该窗口崩溃造成 PEL
 
 维护循环由 `consumer` 拉取前触发，也可显式调用 `await broker.maintain(queue)`。它
 扫描 lease 与 expiry ZSet：超时 lease 会重新入 Stream 或进入 DLQ；到期消息进入 EQ。
-Redis Cluster 不在 v0.2 兼容范围内，因为精确 dedup key 与队列 key 可能不在同一
-hash slot，无法承诺跨槽 Lua 原子性。
+当前 backend 不支持 Sentinel 或 Redis Cluster，不承诺对应拓扑下的连接、故障转移或
+跨槽 Lua 原子性。
 
 `inspect()` 从 `ready` ZSet 读取 READY 数量与最早可消费时间，不扫描整个 Stream 或对
 每个 entry 再读取一次消息 Hash。
 
 新建 Redis key 的 namespace 和 queue 必须匹配
-`[A-Za-z0-9][A-Za-z0-9._-]{0,127}`：首字符为 ASCII 字母或数字，长度最多 128。
-这避免了 Redis hash tag 和分隔符产生歧义。已有 v0.2 名称仅可在显式
-`allow_legacy_names=True` 时按旧规则 `[A-Za-z0-9._-]+`（最多 255 字符）读取；改名需迁移
+`[A-Za-z0-9][A-Za-z0-9._:-]{0,127}`：首字符为 ASCII 字母或数字，长度最多 128，
+并允许使用 `aa:bb` 风格的名称。Redis queue key 直接使用 queue 名称，不添加 `{}` hash tag。
+已有 v0.2 名称仅可在显式
+`allow_legacy_names=True` 时按兼容规则 `[A-Za-z0-9._:-]+`（最多 255 字符）读取；改名需迁移
 对应 Redis keyspace，详见 [v0.2 → v0.3 迁移说明](migration-v0.2-v0.3.md)。

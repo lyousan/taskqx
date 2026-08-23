@@ -708,7 +708,7 @@ wheels = [
 
 [[package]]
 name = "taskqx"
-version = "0.7.0.dev0"
+version = "0.7.1"
 source = { editable = "." }
 dependencies = [
     { name = "aiosqlite" },
