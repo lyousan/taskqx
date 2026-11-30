@@ -6,13 +6,18 @@ from taskqx.broker.redis_calls import (
     RedisScriptCall,
     batch_submit_call,
     claim_call,
+    cleanup_acked_batch_call,
     cleanup_acked_call,
     cleanup_terminal_call,
+    due_delayed_batch_call,
     due_delayed_call,
+    expire_batch_call,
     expire_call,
     extend_lease_call,
     finish_call,
+    pel_recover_batch_call,
     pel_recover_call,
+    reclaim_lease_batch_call,
     reclaim_lease_call,
     replay_dead_letter_call,
     replay_expired_call,
@@ -22,13 +27,18 @@ from taskqx.broker.redis_scripts import (
     BATCH_SUBMIT,
     CLAIM,
     CLEANUP_ACKED,
+    CLEANUP_ACKED_BATCH,
     CLEANUP_TERMINAL,
     DUE_DELAYED,
+    DUE_DELAYED_BATCH,
     EXPIRE,
+    EXPIRE_BATCH,
     EXTEND_LEASE,
     FINISH,
     PEL_RECOVER,
+    PEL_RECOVER_BATCH,
     RECLAIM_LEASE,
+    RECLAIM_LEASE_BATCH,
     REPLAY_DEAD_LETTER,
     REPLAY_EXPIRED,
     SUBMIT,
@@ -87,6 +97,70 @@ def test_script_call_passes_the_exact_eval_boundary() -> None:
     redis = Redis()
     assert asyncio.run(call.execute(redis)) == 1
     assert redis.values == ("return 1", 1, "key", "arg")
+
+
+def test_script_call_caches_sha1_uses_evalsha_and_reloads_on_noscript() -> None:
+    import asyncio
+    import hashlib
+
+    import pytest
+
+    script = "return KEYS[1]"
+    expected_sha = hashlib.sha1(script.encode("utf-8")).hexdigest()
+    call = RedisScriptCall(script, ("k1",), ("a1",))
+
+    class CachingRedis:
+        def __init__(self) -> None:
+            self.loaded: dict[str, str] = {}
+            self.events: list[tuple[str, object]] = []
+
+        async def eval(self, *_values: object) -> str:
+            raise AssertionError("eval must not be used when evalsha/script_load exist")
+
+        async def script_load(self, body: str) -> str:
+            sha = hashlib.sha1(body.encode("utf-8")).hexdigest()
+            self.loaded[sha] = body
+            self.events.append(("script_load", sha))
+            return sha
+
+        async def evalsha(self, sha: str, numkeys: int, *items: object) -> str:
+            self.events.append(("evalsha", (sha, numkeys, items)))
+            if sha not in self.loaded:
+                raise RuntimeError("NOSCRIPT No matching script. Please use EVAL.")
+            return f"ok:{items[0]}:{items[1]}"
+
+    async def exercise() -> None:
+        redis = CachingRedis()
+        assert await call.execute(redis) == "ok:k1:a1"
+        assert redis.events == [
+            ("evalsha", (expected_sha, 1, ("k1", "a1"))),
+            ("script_load", expected_sha),
+            ("evalsha", (expected_sha, 1, ("k1", "a1"))),
+        ]
+
+        redis.events.clear()
+        assert await call.execute(redis) == "ok:k1:a1"
+        assert redis.events == [("evalsha", (expected_sha, 1, ("k1", "a1")))]
+
+        # Simulate SCRIPT FLUSH on Redis server -> automatic reload via SCRIPT LOAD.
+        redis.loaded.clear()
+        redis.events.clear()
+        assert await call.execute(redis) == "ok:k1:a1"
+        assert redis.events == [
+            ("evalsha", (expected_sha, 1, ("k1", "a1"))),
+            ("script_load", expected_sha),
+            ("evalsha", (expected_sha, 1, ("k1", "a1"))),
+        ]
+
+        # Non-NOSCRIPT errors must propagate directly without calling script_load.
+        class BrokenEvalshaRedis(CachingRedis):
+            async def evalsha(self, sha: str, numkeys: int, *items: object) -> str:
+                raise ConnectionError("network drop")
+
+        with pytest.raises(ConnectionError, match="network drop"):
+            await call.execute(BrokenEvalshaRedis())
+
+    asyncio.run(exercise())
 
 
 def test_submission_call_layouts_match_lua_keys_and_argv() -> None:
@@ -344,3 +418,108 @@ def test_delivery_and_maintenance_scripts_keep_transition_contracts() -> None:
     assert "UNLINK" in CLEANUP_TERMINAL and "HDEL" in CLEANUP_TERMINAL
     assert "LREM" in CLEANUP_TERMINAL and "ZREM" in CLEANUP_TERMINAL
     assert "cleanup_at" in CLEANUP_TERMINAL and "status ~= expected" in CLEANUP_TERMINAL
+
+
+def test_batch_maintenance_call_layouts_and_lua_contracts() -> None:
+    backend = _Keyspace()
+
+    due_batch = due_delayed_batch_call(
+        backend,
+        queue="jobs",
+        message_ids=("m1", "m2"),
+        now=100,
+        expired_cleanup_ttl=60.0,
+    )
+    assert due_batch.script == DUE_DELAYED_BATCH
+    assert due_batch.keys == (
+        "ns:queue:jobs:delayed",
+        "ns:queue:jobs:ready",
+        "ns:queue:jobs:stream",
+        "ns:queue:jobs:eq",
+        "ns:queue:jobs:expiry",
+        "ns:queue:jobs:cleanup:expired",
+        "ns:queue:jobs:message:m1",
+        "ns:queue:jobs:message:m2",
+    )
+    assert due_batch.args == ("100", "60.0", "m1", "m2")
+    assert "KEYS[6 + i]" in DUE_DELAYED_BATCH and "ARGV[2 + i]" in DUE_DELAYED_BATCH
+    assert "return output" in DUE_DELAYED_BATCH
+
+    exp_batch = expire_batch_call(
+        backend,
+        queue="jobs",
+        message_ids=("m1", "m2"),
+        now=100,
+        expired_cleanup_ttl=60.0,
+    )
+    assert exp_batch.script == EXPIRE_BATCH
+    assert exp_batch.keys == (
+        "ns:queue:jobs:leases",
+        "ns:queue:jobs:expiry",
+        "ns:queue:jobs:stream",
+        "ns:queue:jobs:eq",
+        "ns:queue:jobs:ready",
+        "ns:queue:jobs:delayed",
+        "ns:queue:jobs:cleanup:expired",
+        "ns:queue:jobs:message:m1",
+        "ns:queue:jobs:message:m2",
+    )
+    assert exp_batch.args == ("100", "taskqx", "60.0", "m1", "m2")
+    assert "KEYS[7 + i]" in EXPIRE_BATCH and "ARGV[3 + i]" in EXPIRE_BATCH
+    assert "return output" in EXPIRE_BATCH
+
+    reclaim_batch = reclaim_lease_batch_call(
+        backend,
+        queue="jobs",
+        message_ids=("m1", "m2"),
+        now=100,
+        expired_cleanup_ttl=60.0,
+        dead_lettered_cleanup_ttl=120.0,
+    )
+    assert reclaim_batch.script == RECLAIM_LEASE_BATCH
+    assert reclaim_batch.keys == (
+        "ns:queue:jobs:leases",
+        "ns:queue:jobs:expiry",
+        "ns:queue:jobs:stream",
+        "ns:queue:jobs:dlq",
+        "ns:queue:jobs:stats",
+        "ns:queue:jobs:eq",
+        "ns:queue:jobs:ready",
+        "ns:queue:jobs:cleanup:expired",
+        "ns:queue:jobs:cleanup:dead_lettered",
+        "ns:queue:jobs:message:m1",
+        "ns:queue:jobs:message:m2",
+    )
+    assert reclaim_batch.args == ("100", "taskqx", "60.0", "120.0", "m1", "m2")
+    assert "KEYS[9 + i]" in RECLAIM_LEASE_BATCH and "ARGV[4 + i]" in RECLAIM_LEASE_BATCH
+    assert "return output" in RECLAIM_LEASE_BATCH
+
+    acked_batch = cleanup_acked_batch_call(
+        backend,
+        queue="jobs",
+        message_ids=("m1", "m2"),
+        now=100,
+    )
+    assert acked_batch.script == CLEANUP_ACKED_BATCH
+    assert acked_batch.keys == (
+        "ns:queue:jobs:retention",
+        "ns:queue:jobs:message:m1",
+        "ns:queue:jobs:message:m2",
+    )
+    assert acked_batch.args == ("100", "m1", "m2")
+    assert "KEYS[1 + i]" in CLEANUP_ACKED_BATCH and "ARGV[1 + i]" in CLEANUP_ACKED_BATCH
+
+    pel_batch = pel_recover_batch_call(
+        backend,
+        queue="jobs",
+        entries=(("1-0", "m1"), ("2-0", "m2")),
+    )
+    assert pel_batch.script == PEL_RECOVER_BATCH
+    assert pel_batch.keys == (
+        "ns:queue:jobs:stream",
+        "ns:queue:jobs:stats",
+        "ns:queue:jobs:message:m1",
+        "ns:queue:jobs:message:m2",
+    )
+    assert pel_batch.args == ("taskqx", "1-0", "m1", "2-0", "m2")
+    assert "KEYS[2 + i]" in PEL_RECOVER_BATCH and "ARGV[2 * i]" in PEL_RECOVER_BATCH

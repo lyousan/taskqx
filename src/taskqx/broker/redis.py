@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import json
 import logging
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import replace
@@ -130,6 +131,8 @@ class RedisBroker:
         submission_stores: Mapping[str, Any] | None = None,
         queue_submission_profiles: Mapping[str, str] | None = None,
         consistency_pel_page_size: int = 1_000,
+        maintenance_batch_size: int = 100,
+        health_sample_size: int = 100,
         queues: Mapping[str, QueueConfig] | None = None,
         default_ack_tombstone_ttl: timedelta = timedelta(minutes=5),
         auto_cleanup: AutoCleanupConfig | None = None,
@@ -149,6 +152,18 @@ class RedisBroker:
             raise ValidationError(
                 "default_max_attempts 必须大于等于 1，pending_recovery_seconds 不能为负数，consistency_pel_page_size 必须为正数"
             )
+        if (
+            isinstance(maintenance_batch_size, bool)
+            or not isinstance(maintenance_batch_size, int)
+            or maintenance_batch_size < 1
+        ):
+            raise ValidationError("maintenance_batch_size 必须为正整数")
+        if (
+            isinstance(health_sample_size, bool)
+            or not isinstance(health_sample_size, int)
+            or health_sample_size < 1
+        ):
+            raise ValidationError("health_sample_size 必须为正整数")
         if (
             not isinstance(default_ack_tombstone_ttl, timedelta)
             or default_ack_tombstone_ttl.total_seconds() <= 0
@@ -183,6 +198,8 @@ class RedisBroker:
         )
         self._pending_recovery_ms = int(pending_recovery_seconds * 1000)
         self._consistency_pel_page_size = consistency_pel_page_size
+        self._maintenance_batch_size = maintenance_batch_size
+        self._health_sample_size = health_sample_size
         if event_sink is not None and events is not None:
             raise ValidationError("event_sink 与 events 不能同时配置")
         self.middleware, self.metrics, self.event_sink, self._closed = (
@@ -236,6 +253,28 @@ class RedisBroker:
 
     def _keyspace_version_key(self) -> str:
         return f"{self._namespace}:meta:keyspace_version"
+
+    def _queue_serializers_key(self, queue: str) -> str:
+        return self._queue_key(queue, "serializers")
+
+    async def _record_serializer_identity(
+        self, queue: str, name: str, version: str
+    ) -> None:
+        sadd = getattr(self._redis, "sadd", None)
+        if callable(sadd):
+            await sadd(
+                self._queue_serializers_key(queue),
+                _encode_serializer_identity(name, version),
+            )
+
+    async def _record_queue_dedup(
+        self, queue: str, dedup_redis_key: str, expires_at: float
+    ) -> None:
+        zadd = getattr(self._redis, "zadd", None)
+        if callable(zadd):
+            await zadd(
+                self._queue_key(queue, "dedup-index"), {dedup_redis_key: expires_at}
+            )
 
     def _group_name(self) -> str:
         """返回当前 namespace 内稳定的 Consumer Group 名称。"""
@@ -653,6 +692,19 @@ class RedisBroker:
             await self._redis.hset(
                 self._message_index_key(), prepared.message_id, prepared.queue
             )
+            await self._record_serializer_identity(
+                prepared.queue, prepared.serializer_name, prepared.serializer_version
+            )
+            if (
+                prepared.dedup_key is not None
+                and prepared.dedup_scope is not None
+                and prepared.dedup_ttl_ms is not None
+            ):
+                await self._record_queue_dedup(
+                    prepared.queue,
+                    self._dedup_key(prepared.dedup_scope, prepared.dedup_key),
+                    _timestamp(prepared.created_at) + prepared.dedup_ttl_ms / 1000.0,
+                )
             if prepared.status == MessageStatus.EXPIRED.value:
                 expired_ttl = self._auto_cleanup(prepared.queue).ttl_for(
                     MessageStatus.EXPIRED
@@ -841,8 +893,12 @@ class RedisBroker:
     async def _extend(self, delivery: RedisDelivery, seconds: float | None) -> datetime:
         return await self._state_machine.extend(delivery, seconds)
 
-    async def _recover_uncommitted_pel(self, queue: str) -> int:
-        return await self._state_machine.recover_uncommitted_pel(queue)
+    async def _recover_uncommitted_pel(
+        self, queue: str, *, batch_size: int | None = None
+    ) -> int:
+        return await self._state_machine.recover_uncommitted_pel(
+            queue, batch_size=batch_size
+        )
 
     async def _emit_maintenance_event(
         self,
@@ -865,9 +921,11 @@ class RedisBroker:
             metric_name=metric_name,
         )
 
-    async def maintain(self, queue: str | None = None) -> int:
+    async def maintain(
+        self, queue: str | None = None, *, batch_size: int | None = None
+    ) -> int:
         """回收已到期租约，并把 READY/LEASED 的过期消息移入 EQ。"""
-        return await self._maintenance.run(queue)
+        return await self._maintenance.run(queue, batch_size=batch_size)
 
     async def cleanup(
         self, queue: str | None = None, *, limit: int | None = None
@@ -1162,8 +1220,123 @@ class RedisBroker:
             payload_pruned=fields.get("payload_pruned") == "1",
         )
 
+    async def _bounded_scan(
+        self, *, match: str, limit: int, max_steps: int = 20
+    ) -> list[str]:
+        """Scan up to ``limit`` keys using at most ``max_steps`` SCAN commands."""
+        scan = getattr(self._redis, "scan", None)
+        if not callable(scan):
+            scan_iter = getattr(self._redis, "scan_iter", None)
+            if not callable(scan_iter):
+                return []
+            found: list[str] = []
+            async for raw_key in scan_iter(match=match):
+                found.append(_as_text(raw_key))
+                if len(found) >= limit:
+                    break
+            return found
+        cursor = 0
+        keys: list[str] = []
+        seen: set[str] = set()
+        for _ in range(max_steps):
+            cursor, batch = await scan(
+                cursor=cursor, match=match, count=max(10, limit)
+            )
+            for raw_key in batch:
+                key = _as_text(raw_key)
+                if key not in seen:
+                    seen.add(key)
+                    keys.append(key)
+                    if len(keys) >= limit:
+                        return keys
+            if cursor == 0:
+                break
+        return keys
+
+    async def _discover_health_queues(self) -> set[str]:
+        queues = set(self._queues)
+        catalog: tuple[str, ...] = ()
+        smembers = getattr(self._redis, "smembers", None)
+        if callable(smembers):
+            catalog = await self._catalog_queues()
+            queues.update(catalog)
+        if not catalog:
+            stream_suffix = ":stream"
+            stream_prefix = f"{self._namespace}:queue:"
+            for key in await self._bounded_scan(
+                match=f"{self._namespace}:queue:*:stream",
+                limit=self._health_sample_size,
+            ):
+                if key.startswith(stream_prefix) and key.endswith(stream_suffix):
+                    queues.add(key[len(stream_prefix) : -len(stream_suffix)])
+        return queues
+
+    async def _sample_message_keys_for_health(
+        self, *, keyspace_version: str | None
+    ) -> list[str]:
+        limit = self._health_sample_size
+        sampled: list[str] = []
+        hscan = getattr(self._redis, "hscan", None)
+        if callable(hscan):
+            cursor = 0
+            for _ in range(20):
+                cursor, entries = await hscan(
+                    self._message_index_key(), cursor=cursor, count=max(10, limit)
+                )
+                items = entries.items() if isinstance(entries, Mapping) else entries
+                for raw_id, raw_queue in items:
+                    sampled.append(
+                        self._message_key(_as_text(raw_queue), _as_text(raw_id))
+                    )
+                    if len(sampled) >= limit:
+                        return sampled
+                if cursor == 0:
+                    break
+        if not sampled and keyspace_version != _REDIS_KEYSPACE_VERSION:
+            for pattern in (
+                f"{self._namespace}:queue:*:message:*",
+                f"{self._namespace}:message:*",
+            ):
+                remaining = limit - len(sampled)
+                if remaining <= 0:
+                    break
+                sampled.extend(
+                    await self._bounded_scan(match=pattern, limit=remaining)
+                )
+        return sampled[:limit]
+
+    async def _inspect_message_serializers_for_health(
+        self, keys: list[str], unavailable: list[str]
+    ) -> int:
+        legacy_messages = 0
+        hmget = getattr(self._redis, "hmget", None)
+        for key in keys:
+            if callable(hmget):
+                raw_status, raw_name, raw_version = await hmget(
+                    key, ("status", "serializer_name", "serializer_version")
+                )
+                if raw_status is None:
+                    continue
+            else:
+                fields = await self._redis.hgetall(key)
+                if not fields:
+                    continue
+                raw_name = fields.get("serializer_name", fields.get(b"serializer_name"))
+                raw_version = fields.get(
+                    "serializer_version", fields.get(b"serializer_version")
+                )
+            if raw_name is None or raw_version is None:
+                legacy_messages += 1
+                continue
+            name, version = _as_text(raw_name), _as_text(raw_version)
+            try:
+                self.serializer_registry.resolve(name, version)
+            except SerializerUnavailableError:
+                unavailable.append(f"{name}@{version}")
+        return legacy_messages
+
     async def health_check(self) -> HealthReport:
-        """Run strictly read-only Redis diagnostics without claiming or modifying messages."""
+        """Run strictly read-only, bounded Redis diagnostics without claiming or modifying messages."""
 
         if self._closed:
             return HealthReport(
@@ -1206,17 +1379,9 @@ class RedisBroker:
         missing_configured_groups: list[str] = []
         missing_dynamic_groups: list[str] = []
         unavailable: list[str] = []
+        queues: set[str] = set()
         try:
-            stream_suffix = ":stream"
-            stream_prefix = f"{self._namespace}:queue:"
-            queues = set(self._queues)
-            async for raw_key in self._redis.scan_iter(
-                match=f"{self._namespace}:queue:*:stream"
-            ):
-                key = _as_text(raw_key)
-                if not key.startswith(stream_prefix) or not key.endswith(stream_suffix):
-                    continue
-                queues.add(key[len(stream_prefix) : -len(stream_suffix)])
+            queues = await self._discover_health_queues()
             for queue in sorted(queues):
                 stream = self._queue_key(queue, "stream")
                 if not await self._redis.exists(stream):
@@ -1260,24 +1425,32 @@ class RedisBroker:
 
         legacy_messages = 0
         try:
-            for pattern in (
-                f"{self._namespace}:queue:*:message:*",
-                f"{self._namespace}:message:*",
-            ):
-                async for raw_key in self._redis.scan_iter(match=pattern):
-                    fields = await self._redis.hgetall(raw_key)
-                    raw_name = fields.get("serializer_name", fields.get(b"serializer_name"))
-                    raw_version = fields.get(
-                        "serializer_version", fields.get(b"serializer_version")
-                    )
-                    if raw_name is None or raw_version is None:
-                        legacy_messages += 1
-                        continue
-                    name, version = _as_text(raw_name), _as_text(raw_version)
-                    try:
-                        self.serializer_registry.resolve(name, version)
-                    except SerializerUnavailableError:
-                        unavailable.append(f"{name}@{version}")
+            smembers = getattr(self._redis, "smembers", None)
+            if callable(smembers):
+                for queue in sorted(queues):
+                    for raw_identity in await smembers(
+                        self._queue_serializers_key(queue)
+                    ):
+                        name, version = _decode_serializer_identity(
+                            _as_text(raw_identity)
+                        )
+                        try:
+                            self.serializer_registry.resolve(name, version)
+                        except SerializerUnavailableError:
+                            unavailable.append(f"{name}@{version}")
+
+            raw_keyspace_version = await self._redis.get(self._keyspace_version_key())
+            keyspace_version = (
+                _as_text(raw_keyspace_version)
+                if raw_keyspace_version is not None
+                else None
+            )
+            sampled_keys = await self._sample_message_keys_for_health(
+                keyspace_version=keyspace_version
+            )
+            legacy_messages = await self._inspect_message_serializers_for_health(
+                sampled_keys, unavailable
+            )
             checks.append(
                 HealthCheck(
                     "serializer_registry",
@@ -1663,6 +1836,14 @@ class RedisBroker:
             if not existing:
                 await self._redis.hset(target_key, mapping=fields)
             await self._register_queue(queue)
+            raw_name = fields.get("serializer_name", fields.get(b"serializer_name"))
+            raw_version = fields.get(
+                "serializer_version", fields.get(b"serializer_version")
+            )
+            if raw_name is not None and raw_version is not None:
+                await self._record_serializer_identity(
+                    queue, _as_text(raw_name), _as_text(raw_version)
+                )
             await self._redis.hset(self._message_index_key(), message_id, queue)
             await self._redis.unlink(source_key)
             (resumed if was_resumed else migrated).append(message_id)
@@ -1692,6 +1873,19 @@ class RedisBroker:
 
 def _as_text(value: Any) -> str:
     return value.decode() if isinstance(value, bytes) else str(value)
+
+
+def _encode_serializer_identity(name: str, version: str) -> str:
+    return json.dumps([name, version])
+
+
+def _decode_serializer_identity(value: str) -> tuple[str, str]:
+    if value.startswith("["):
+        parsed = json.loads(value)
+        if isinstance(parsed, list) and len(parsed) == 2:
+            return str(parsed[0]), str(parsed[1])
+    name, _, version = value.rpartition("@")
+    return (name, version) if name else (value, "")
 
 
 # Compatibility exports; implementations belong to submission.redis.

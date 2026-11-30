@@ -83,7 +83,16 @@ class RedisObservability:
         """Best-effort sink isolation after a successful maintenance script."""
 
         broker = self._broker
+        has_event_subscribers = bool(
+            broker.event_sink is not None or broker.middleware._hooks.get("event")
+        )
+        if not has_event_subscribers and broker.metrics is None:
+            return
         try:
+            if not has_event_subscribers:
+                if metric_name is not None:
+                    await metric(broker.metrics, metric_name, queue=queue)
+                return
             fields = await broker._redis.hgetall(broker._message_key(queue, message_id))
             if not fields:
                 return

@@ -8,9 +8,11 @@ be asserted without a Redis server.
 from __future__ import annotations
 
 import base64
+import hashlib
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
+from weakref import WeakKeyDictionary
 
 from ..submission.base import PreparedSubmission
 from ..types import MessageStatus
@@ -19,29 +21,88 @@ from .redis_scripts import (
     BATCH_SUBMIT,
     CLAIM,
     CLEANUP_ACKED,
+    CLEANUP_ACKED_BATCH,
     CLEANUP_TERMINAL,
     DUE_DELAYED,
+    DUE_DELAYED_BATCH,
     EXPIRE,
+    EXPIRE_BATCH,
     EXTEND_LEASE,
     FINISH,
     PEL_RECOVER,
+    PEL_RECOVER_BATCH,
     RECLAIM_LEASE,
+    RECLAIM_LEASE_BATCH,
     REPLAY_DEAD_LETTER,
     REPLAY_EXPIRED,
     SUBMIT,
 )
 
+_SCRIPT_SHA1: dict[str, str] = {}
+_CLIENT_SCRIPT_SHAS: WeakKeyDictionary[Any, dict[str, str]] = WeakKeyDictionary()
+
+
+def _script_sha1(script: str) -> str:
+    sha = _SCRIPT_SHA1.get(script)
+    if sha is None:
+        sha = hashlib.sha1(script.encode("utf-8")).hexdigest()
+        _SCRIPT_SHA1[script] = sha
+    return sha
+
+
+def _is_noscript_error(exc: BaseException) -> bool:
+    if any("NOSCRIPT" in cls.__name__.upper() for cls in type(exc).__mro__):
+        return True
+    message = str(exc).upper()
+    return "NOSCRIPT" in message or "NO MATCHING SCRIPT" in message
+
 
 @dataclass(frozen=True, slots=True)
 class RedisScriptCall:
-    """A fully specified ``EVAL`` call, excluding the Redis client itself."""
+    """A fully specified Lua invocation executed via ``EVALSHA`` with ``EVAL`` fallback."""
 
     script: str
     keys: tuple[str, ...]
     args: tuple[str, ...]
 
+    def _cached_sha(self, redis: Any) -> str:
+        try:
+            client_shas = _CLIENT_SCRIPT_SHAS.get(redis)
+        except TypeError:
+            client_shas = None
+        if client_shas is not None and self.script in client_shas:
+            return client_shas[self.script]
+        return _script_sha1(self.script)
+
+    def _store_client_sha(self, redis: Any, sha: str) -> None:
+        try:
+            client_shas = _CLIENT_SCRIPT_SHAS.get(redis)
+            if client_shas is None:
+                client_shas = {}
+                _CLIENT_SCRIPT_SHAS[redis] = client_shas
+            client_shas[self.script] = sha
+        except TypeError:
+            pass
+
     async def execute(self, redis: Any) -> Any:
-        return await redis.eval(self.script, len(self.keys), *self.keys, *self.args)
+        evalsha = getattr(redis, "evalsha", None)
+        script_load = getattr(redis, "script_load", None)
+        if not callable(evalsha) or not callable(script_load):
+            return await redis.eval(self.script, len(self.keys), *self.keys, *self.args)
+        sha = self._cached_sha(redis)
+        try:
+            return await evalsha(sha, len(self.keys), *self.keys, *self.args)
+        except Exception as exc:
+            if not _is_noscript_error(exc):
+                raise
+            loaded = await script_load(self.script)
+            if loaded is not None:
+                loaded_sha = loaded.decode() if isinstance(loaded, bytes) else str(loaded)
+                if loaded_sha:
+                    sha = loaded_sha
+                    if sha != _script_sha1(self.script):
+                        self._store_client_sha(redis, sha)
+            return await evalsha(sha, len(self.keys), *self.keys, *self.args)
 
 
 class RedisKeyspace(Protocol):
@@ -255,6 +316,27 @@ def pel_recover_call(
     )
 
 
+def pel_recover_batch_call(
+    backend: RedisKeyspace,
+    *,
+    queue: str,
+    entries: Sequence[tuple[str, str]],
+) -> RedisScriptCall:
+    """Build one batched PEL recovery call for ``(entry_id, message_id)`` pairs."""
+    return RedisScriptCall(
+        PEL_RECOVER_BATCH,
+        (
+            backend._queue_key(queue, "stream"),
+            backend._queue_key(queue, "stats"),
+            *(backend._message_key(queue, message_id) for _, message_id in entries),
+        ),
+        (
+            backend._group_name(),
+            *(value for pair in entries for value in pair),
+        ),
+    )
+
+
 def due_delayed_call(
     backend: RedisKeyspace,
     *,
@@ -280,6 +362,35 @@ def due_delayed_call(
             )
         ),
         (str(now), message_id, str(expired_cleanup_ttl)),
+    )
+
+
+def due_delayed_batch_call(
+    backend: RedisKeyspace,
+    *,
+    queue: str,
+    message_ids: Sequence[str],
+    now: float,
+    expired_cleanup_ttl: float = -1.0,
+) -> RedisScriptCall:
+    """Build one batched delayed-promotion call for up to ``batch_size`` messages."""
+    return RedisScriptCall(
+        DUE_DELAYED_BATCH,
+        (
+            *(
+                backend._queue_key(queue, kind)
+                for kind in (
+                    "delayed",
+                    "ready",
+                    "stream",
+                    "eq",
+                    "expiry",
+                    "cleanup:expired",
+                )
+            ),
+            *(backend._message_key(queue, message_id) for message_id in message_ids),
+        ),
+        (str(now), str(expired_cleanup_ttl), *message_ids),
     )
 
 
@@ -309,6 +420,36 @@ def expire_call(
             )
         ),
         (str(now), backend._group_name(), message_id, str(expired_cleanup_ttl)),
+    )
+
+
+def expire_batch_call(
+    backend: RedisKeyspace,
+    *,
+    queue: str,
+    message_ids: Sequence[str],
+    now: float,
+    expired_cleanup_ttl: float = -1.0,
+) -> RedisScriptCall:
+    """Build one batched expiry call for up to ``batch_size`` messages."""
+    return RedisScriptCall(
+        EXPIRE_BATCH,
+        (
+            *(
+                backend._queue_key(queue, kind)
+                for kind in (
+                    "leases",
+                    "expiry",
+                    "stream",
+                    "eq",
+                    "ready",
+                    "delayed",
+                    "cleanup:expired",
+                )
+            ),
+            *(backend._message_key(queue, message_id) for message_id in message_ids),
+        ),
+        (str(now), backend._group_name(), str(expired_cleanup_ttl), *message_ids),
     )
 
 
@@ -350,6 +491,45 @@ def reclaim_lease_call(
     )
 
 
+def reclaim_lease_batch_call(
+    backend: RedisKeyspace,
+    *,
+    queue: str,
+    message_ids: Sequence[str],
+    now: float,
+    expired_cleanup_ttl: float = -1.0,
+    dead_lettered_cleanup_ttl: float = -1.0,
+) -> RedisScriptCall:
+    """Build one batched lease-reclaim call for up to ``batch_size`` messages."""
+    return RedisScriptCall(
+        RECLAIM_LEASE_BATCH,
+        (
+            *(
+                backend._queue_key(queue, kind)
+                for kind in (
+                    "leases",
+                    "expiry",
+                    "stream",
+                    "dlq",
+                    "stats",
+                    "eq",
+                    "ready",
+                    "cleanup:expired",
+                    "cleanup:dead_lettered",
+                )
+            ),
+            *(backend._message_key(queue, message_id) for message_id in message_ids),
+        ),
+        (
+            str(now),
+            backend._group_name(),
+            str(expired_cleanup_ttl),
+            str(dead_lettered_cleanup_ttl),
+            *message_ids,
+        ),
+    )
+
+
 def cleanup_acked_call(
     backend: RedisKeyspace, *, queue: str, message_id: str, now: float
 ) -> RedisScriptCall:
@@ -362,6 +542,20 @@ def cleanup_acked_call(
             backend._queue_key(queue, "retention"),
         ),
         (str(now), message_id),
+    )
+
+
+def cleanup_acked_batch_call(
+    backend: RedisKeyspace, *, queue: str, message_ids: Sequence[str], now: float
+) -> RedisScriptCall:
+    """Build batched conditional ACK payload pruning for due tombstones."""
+    return RedisScriptCall(
+        CLEANUP_ACKED_BATCH,
+        (
+            backend._queue_key(queue, "retention"),
+            *(backend._message_key(queue, message_id) for message_id in message_ids),
+        ),
+        (str(now), *message_ids),
     )
 
 

@@ -71,6 +71,30 @@ redis.call('HSET', KEYS[1], 'entry_id', next_entry, 'last_action', 'pel_recovere
 redis.call('HINCRBY', KEYS[3], 'reclaimed_total', 1); return 1
 """
 
+# Batch PEL recovery for uncommitted XREADGROUP entries.
+# KEYS: stream, stats, *message_keys
+# ARGV: group, entry_1, message_id_1, ...
+PEL_RECOVER_BATCH = """
+local group = ARGV[1]
+local output = {}
+for i = 1, (#KEYS - 2) do
+  local msg_key = KEYS[2 + i]
+  local entry_id = ARGV[2 * i]
+  local msg_id = ARGV[2 * i + 1]
+  local code = 0
+  if redis.call('HGET', msg_key, 'status') == 'ready' and redis.call('HGET', msg_key, 'entry_id') == entry_id then
+    redis.call('XACK', KEYS[1], group, entry_id)
+    redis.call('XDEL', KEYS[1], entry_id)
+    local next_entry = redis.call('XADD', KEYS[1], '*', 'message_id', msg_id, 'envelope', redis.call('HGET', msg_key, 'envelope'))
+    redis.call('HSET', msg_key, 'entry_id', next_entry, 'last_action', 'pel_recovered')
+    redis.call('HINCRBY', KEYS[2], 'reclaimed_total', 1)
+    code = 1
+  end
+  table.insert(output, code)
+end
+return output
+"""
+
 CLAIM = """
 local state = redis.call('HGET', KEYS[1], 'status')
 if state ~= 'ready' or redis.call('HGET', KEYS[1], 'entry_id') ~= ARGV[8] then redis.call('XACK', KEYS[5], ARGV[7], ARGV[8]); redis.call('XDEL', KEYS[5], ARGV[8]); return 0 end
@@ -208,6 +232,173 @@ if status ~= 'acked' then redis.call('ZREM', KEYS[2], ARGV[2]); return 0 end
 local retention_until = tonumber(redis.call('HGET', KEYS[1], 'retention_until') or '0')
 if retention_until == 0 or retention_until > tonumber(ARGV[1]) then return 0 end
 redis.call('HDEL', KEYS[1], 'envelope'); redis.call('HSET', KEYS[1], 'payload_pruned', '1'); redis.call('ZREM', KEYS[2], ARGV[2]); return 1
+"""
+
+# Batch-promote due delayed messages (or expire if expires_at <= now).
+# KEYS: delayed, ready, stream, eq, expiry, cleanup:expired, *message_keys
+# ARGV: now, expired_cleanup_ttl, *message_ids
+DUE_DELAYED_BATCH = """
+local now = tonumber(ARGV[1])
+local exp_ttl = tonumber(ARGV[2] or '-1')
+local output = {}
+for i = 1, (#ARGV - 2) do
+  local msg_key = KEYS[6 + i]
+  local msg_id = ARGV[2 + i]
+  local code = 0
+  if redis.call('HGET', msg_key, 'status') == 'delayed' then
+    local available = tonumber(redis.call('HGET', msg_key, 'available_at') or '0')
+    if available > 0 and available <= now then
+      local expires = tonumber(redis.call('HGET', msg_key, 'expires_at') or '0')
+      if expires > 0 and expires <= now then
+        redis.call('HSET', msg_key, 'status', 'expired', 'last_action', 'expired', 'expired_at', ARGV[1], 'status_at_expiry', 'delayed', 'last_delivery_id', '')
+        redis.call('ZREM', KEYS[1], msg_id)
+        redis.call('ZREM', KEYS[2], msg_id)
+        redis.call('ZREM', KEYS[5], msg_id)
+        redis.call('LPUSH', KEYS[4], msg_id)
+        if exp_ttl and exp_ttl >= 0 then
+          local cleanup_at = now + exp_ttl
+          redis.call('HSET', msg_key, 'cleanup_at', cleanup_at)
+          redis.call('ZADD', KEYS[6], cleanup_at, msg_id)
+        end
+        code = 2
+      else
+        local entry = redis.call('XADD', KEYS[3], '*', 'message_id', msg_id, 'envelope', redis.call('HGET', msg_key, 'envelope'))
+        redis.call('HSET', msg_key, 'status', 'ready', 'entry_id', entry, 'available_at', '', 'last_action', 'due')
+        redis.call('ZREM', KEYS[1], msg_id)
+        redis.call('ZADD', KEYS[2], ARGV[1], msg_id)
+        code = 1
+      end
+    end
+  end
+  table.insert(output, code)
+end
+return output
+"""
+
+# Batch-expire READY / LEASED / DELAYED messages whose expires_at <= now.
+# KEYS: leases, expiry, stream, eq, ready, delayed, cleanup:expired, *message_keys
+# ARGV: now, group, expired_cleanup_ttl, *message_ids
+EXPIRE_BATCH = """
+local now = tonumber(ARGV[1])
+local group = ARGV[2]
+local exp_ttl = tonumber(ARGV[3] or '-1')
+local output = {}
+for i = 1, (#ARGV - 3) do
+  local msg_key = KEYS[7 + i]
+  local msg_id = ARGV[3 + i]
+  local code = 0
+  local status = redis.call('HGET', msg_key, 'status')
+  local expires = tonumber(redis.call('HGET', msg_key, 'expires_at') or '0')
+  if (status == 'ready' or status == 'leased' or status == 'delayed') and expires ~= 0 and expires <= now then
+    local entry = redis.call('HGET', msg_key, 'entry_id')
+    if entry and entry ~= '' then
+      redis.call('XACK', KEYS[3], group, entry)
+      redis.call('XDEL', KEYS[3], entry)
+    end
+    redis.call('HSET', msg_key, 'status', 'expired', 'last_action', 'expired', 'expired_at', ARGV[1], 'status_at_expiry', status, 'last_delivery_id', redis.call('HGET', msg_key, 'delivery_id') or '')
+    redis.call('HDEL', msg_key, 'consumer_id', 'delivery_id', 'lease_token', 'claimed_at', 'lease_until')
+    redis.call('ZREM', KEYS[1], msg_id)
+    redis.call('ZREM', KEYS[2], msg_id)
+    redis.call('ZREM', KEYS[5], msg_id)
+    redis.call('ZREM', KEYS[6], msg_id)
+    redis.call('LPUSH', KEYS[4], msg_id)
+    if exp_ttl and exp_ttl >= 0 then
+      local cleanup_at = now + exp_ttl
+      redis.call('HSET', msg_key, 'cleanup_at', cleanup_at)
+      redis.call('ZADD', KEYS[7], cleanup_at, msg_id)
+    end
+    code = 1
+  end
+  table.insert(output, code)
+end
+return output
+"""
+
+# Batch-reclaim timed-out leases (expire, DLQ, or re-queue READY).
+# KEYS: leases, expiry, stream, dlq, stats, eq, ready, cleanup:expired, cleanup:dead_lettered, *message_keys
+# ARGV: now, group, expired_cleanup_ttl, dead_lettered_cleanup_ttl, *message_ids
+RECLAIM_LEASE_BATCH = """
+local now = tonumber(ARGV[1])
+local group = ARGV[2]
+local exp_ttl = tonumber(ARGV[3] or '-1')
+local dlq_ttl = tonumber(ARGV[4] or '-1')
+local output = {}
+for i = 1, (#ARGV - 4) do
+  local msg_key = KEYS[9 + i]
+  local msg_id = ARGV[4 + i]
+  local code = 0
+  if redis.call('HGET', msg_key, 'status') == 'leased' and tonumber(redis.call('HGET', msg_key, 'lease_until') or '0') <= now then
+    local entry = redis.call('HGET', msg_key, 'entry_id')
+    local expires = tonumber(redis.call('HGET', msg_key, 'expires_at') or '0')
+    if entry and entry ~= '' then
+      redis.call('XACK', KEYS[3], group, entry)
+      redis.call('XDEL', KEYS[3], entry)
+    end
+    redis.call('ZREM', KEYS[1], msg_id)
+    if expires > 0 and expires <= now then
+      redis.call('HSET', msg_key, 'status', 'expired', 'last_action', 'expired', 'expired_at', ARGV[1], 'status_at_expiry', 'leased', 'last_delivery_id', redis.call('HGET', msg_key, 'delivery_id') or '')
+      redis.call('HDEL', msg_key, 'consumer_id', 'delivery_id', 'lease_token', 'claimed_at', 'lease_until')
+      redis.call('ZREM', KEYS[2], msg_id)
+      redis.call('LPUSH', KEYS[6], msg_id)
+      if exp_ttl and exp_ttl >= 0 then
+        local cleanup_at = now + exp_ttl
+        redis.call('HSET', msg_key, 'cleanup_at', cleanup_at)
+        redis.call('ZADD', KEYS[8], cleanup_at, msg_id)
+      end
+      code = 3
+    else
+      local attempt = tonumber(redis.call('HGET', msg_key, 'attempt'))
+      local maximum = tonumber(redis.call('HGET', msg_key, 'max_attempts'))
+      if attempt >= maximum then
+        redis.call('HSET', msg_key, 'status', 'dead_lettered', 'dead_source', 'lease_timeout', 'last_action', 'lease_timeout', 'last_delivery_id', redis.call('HGET', msg_key, 'delivery_id') or '')
+        redis.call('HDEL', msg_key, 'consumer_id', 'delivery_id', 'lease_token', 'claimed_at', 'lease_until')
+        redis.call('ZREM', KEYS[2], msg_id)
+        redis.call('LPUSH', KEYS[4], msg_id)
+        redis.call('HINCRBY', KEYS[5], 'dead_lettered_total', 1)
+        if dlq_ttl and dlq_ttl >= 0 then
+          local cleanup_at = now + dlq_ttl
+          redis.call('HSET', msg_key, 'cleanup_at', cleanup_at)
+          redis.call('ZADD', KEYS[9], cleanup_at, msg_id)
+        end
+        code = 2
+      else
+        local next_entry = redis.call('XADD', KEYS[3], '*', 'message_id', msg_id, 'envelope', redis.call('HGET', msg_key, 'envelope'))
+        redis.call('HSET', msg_key, 'status', 'ready', 'entry_id', next_entry, 'last_action', 'reclaimed', 'last_delivery_id', redis.call('HGET', msg_key, 'delivery_id') or '')
+        redis.call('HDEL', msg_key, 'consumer_id', 'delivery_id', 'lease_token', 'claimed_at', 'lease_until')
+        redis.call('ZADD', KEYS[7], ARGV[1], msg_id)
+        redis.call('HINCRBY', KEYS[5], 'reclaimed_total', 1)
+        code = 1
+      end
+    end
+  end
+  table.insert(output, code)
+end
+return output
+"""
+
+# Batch-prune business envelopes of due ACKED messages while keeping tombstones.
+# KEYS: retention_zset, *message_keys
+# ARGV: now, *message_ids
+CLEANUP_ACKED_BATCH = """
+local now = tonumber(ARGV[1])
+local pruned = 0
+for i = 1, (#ARGV - 1) do
+  local msg_key = KEYS[1 + i]
+  local msg_id = ARGV[1 + i]
+  local status = redis.call('HGET', msg_key, 'status')
+  if not status or status ~= 'acked' then
+    redis.call('ZREM', KEYS[1], msg_id)
+  else
+    local retention_until = tonumber(redis.call('HGET', msg_key, 'retention_until') or '0')
+    if retention_until > 0 and retention_until <= now then
+      redis.call('HDEL', msg_key, 'envelope')
+      redis.call('HSET', msg_key, 'payload_pruned', '1')
+      redis.call('ZREM', KEYS[1], msg_id)
+      pruned = pruned + 1
+    end
+  end
+end
+return pruned
 """
 
 # Batch-remove due terminal messages (message hash via UNLINK, global lookup index,

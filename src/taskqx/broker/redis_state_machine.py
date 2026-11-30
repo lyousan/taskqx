@@ -10,11 +10,20 @@ from ..observability import metric
 from ..types import FinishOutcome, MessageStatus
 from ._time import datetime_from_timestamp as _datetime
 from ._time import timestamp as _timestamp
-from .redis_calls import claim_call, extend_lease_call, finish_call, pel_recover_call
+from .redis_calls import (
+    claim_call,
+    extend_lease_call,
+    finish_call,
+    pel_recover_batch_call,
+)
 from .redis_components import RedisDelivery
 
 if TYPE_CHECKING:
     from .redis import RedisBroker
+
+
+def _as_text(value: object) -> str:
+    return value.decode() if isinstance(value, bytes) else str(value)
 
 
 class RedisStateMachine:
@@ -193,9 +202,12 @@ class RedisStateMachine:
             raise LeaseLostError("租约已经失效，不能续租")
         return until
 
-    async def recover_uncommitted_pel(self, queue: str) -> int:
+    async def recover_uncommitted_pel(
+        self, queue: str, *, batch_size: int | None = None
+    ) -> int:
         broker = self._broker
         stream = broker._queue_key(queue, "stream")
+        limit = broker._maintenance_batch_size if batch_size is None else batch_size
         try:
             _, entries, _ = await broker._redis.xautoclaim(
                 stream,
@@ -203,23 +215,29 @@ class RedisStateMachine:
                 "taskqx-reclaimer",
                 min_idle_time=broker._pending_recovery_ms,
                 start_id="0-0",
-                count=100,
+                count=limit,
             )
         except Exception as exc:
             if "NOGROUP" in str(exc):
                 return 0
             raise
-        restored = 0
-        for entry_id, fields in entries:
-            message_id = fields["message_id"]
-            moved = int(
-                await pel_recover_call(
-                    broker,
-                    queue=queue,
-                    message_id=message_id,
-                    entry_id=entry_id,
-                ).execute(broker._redis)
+        if not entries:
+            return 0
+        entry_pairs = [
+            (
+                _as_text(entry_id),
+                _as_text(fields.get("message_id", fields.get(b"message_id"))),
             )
+            for entry_id, fields in entries
+        ]
+        results = await pel_recover_batch_call(
+            broker,
+            queue=queue,
+            entries=entry_pairs,
+        ).execute(broker._redis)
+        restored = 0
+        for (_, message_id), raw_moved in zip(entry_pairs, results, strict=True):
+            moved = int(raw_moved)
             restored += moved
             if moved:
                 await broker._emit_maintenance_event(

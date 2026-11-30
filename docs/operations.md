@@ -14,7 +14,11 @@ payload 默认脱敏，只有 `payload show MESSAGE_ID` 或 TUI 的 `v` 才显�
 
 `health_check()` 是严格只读诊断：不会写 schema key、创建 Consumer Group、claim 或 repair。首次 `start()`
 或显式初始化才会写入 schema/version 并为配置 queue 建立 Consumer Group。health 对缺失的配置 queue group
-报告 error；动态 queue 尚未消费时的 group 缺失为 warning。先运行 `health_check()`，再对每个活跃 queue 运行 `check_consistency(queue)`。repair 默认 dry-run；只有
+报告 error；动态 queue 尚未消费时的 group 缺失为 warning。Redis `health_check()` 通过读取队列序列化器元数据
+与有界 `HSCAN + HMGET` 抽样（由 `RedisBroker(..., health_sample_size=100)` 控制）检查序列化器兼容性，
+不再全库 `SCAN + HGETALL` 全部消息；`admin.delete_queue(queue)` 仅依赖队列级 `dedup-index` 清理属于该队列
+的活跃去重记录，不再扫描整个 namespace 的 `dedup:*`（未登记的外部或历史去重键依赖 Redis `PX` TTL 自然过期）。
+先运行 `health_check()`，再对每个活跃 queue 运行 `check_consistency(queue)`。repair 默认 dry-run；只有
 `dry_run=False` 或 CLI `--apply --yes` 才可写入。自动修复仅限派生 Redis index/Stream、SQLite 审计条目与缺失索引；
 leased 消息 PEL 丢失、未知 hash、schema 不匹配和 serializer 不可用只诊断，必须停止 worker、保留备份并人工处置。
 
