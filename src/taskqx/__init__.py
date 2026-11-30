@@ -48,6 +48,7 @@ from .retry import ExponentialBackoff, FixedBackoff, ImmediateBackoff, RetryPoli
 from .scheduler import BackendScheduler
 from .serialization import JsonSerializer, Serializer, SerializerRegistry
 from .types import (
+    AdminBatchResult,
     BatchSubmitItemResult,
     CancelResult,
     ConsumerOptions,
@@ -67,6 +68,7 @@ from .types import (
 from .worker import TaskWorker
 
 __all__ = [
+    "AdminBatchResult",
     "AroundHandleInterceptor",
     "AutoCleanupConfig",
     "BackendCapabilities",

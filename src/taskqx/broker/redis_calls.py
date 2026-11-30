@@ -26,6 +26,7 @@ from .redis_scripts import (
     CLEANUP_ACKED,
     CLEANUP_ACKED_BATCH,
     CLEANUP_TERMINAL,
+    DELETE_AUDIT_BATCH,
     DUE_DELAYED,
     DUE_DELAYED_BATCH,
     EXPIRE,
@@ -780,4 +781,38 @@ def cancel_message_call(
             reason,
             str(cancelled_cleanup_ttl),
         ),
+    )
+
+
+def delete_audit_batch_call(
+    backend: RedisKeyspace,
+    *,
+    queue: str,
+    status: MessageStatus,
+    message_ids: Sequence[str],
+) -> RedisScriptCall:
+    """Build atomic batch deletion for DLQ/EQ entries and their message hashes."""
+
+    audit_kind = {
+        MessageStatus.DEAD_LETTERED: "dlq",
+        MessageStatus.EXPIRED: "eq",
+    }[status]
+    audit_key = backend._queue_key(queue, audit_kind)
+    cleanup_zset = backend._queue_key(queue, f"cleanup:{status.value}")
+    retention_zset = backend._queue_key(queue, "retention")
+    cluster_mode = _is_cluster_mode(backend)
+    index_key = audit_key if cluster_mode else backend._message_index_key()
+    keys = (
+        audit_key,
+        cleanup_zset,
+        retention_zset,
+        index_key,
+        *(backend._message_key(queue, message_id) for message_id in message_ids),
+    )
+    if cluster_mode:
+        _ensure_same_cluster_slot(keys, context="DELETE_AUDIT_BATCH")
+    return RedisScriptCall(
+        DELETE_AUDIT_BATCH,
+        keys,
+        (status.value, *message_ids),
     )

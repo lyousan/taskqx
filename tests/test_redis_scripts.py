@@ -12,6 +12,7 @@ from taskqx.broker.redis_calls import (
     cleanup_acked_batch_call,
     cleanup_acked_call,
     cleanup_terminal_call,
+    delete_audit_batch_call,
     due_delayed_batch_call,
     due_delayed_call,
     expire_batch_call,
@@ -34,6 +35,7 @@ from taskqx.broker.redis_scripts import (
     CLEANUP_ACKED,
     CLEANUP_ACKED_BATCH,
     CLEANUP_TERMINAL,
+    DELETE_AUDIT_BATCH,
     DUE_DELAYED,
     DUE_DELAYED_BATCH,
     EXPIRE,
@@ -568,6 +570,43 @@ def test_cancel_message_call_layout_and_script_contract() -> None:
     assert cancelled_cleanup.args == ("130", "cancelled", "m1")
 
 
+def test_delete_audit_batch_call_layout_and_script_contract() -> None:
+    backend = _Keyspace()
+    dlq_call = delete_audit_batch_call(
+        backend,
+        queue="jobs",
+        status=MessageStatus.DEAD_LETTERED,
+        message_ids=("m1", "m2"),
+    )
+    assert dlq_call.script == DELETE_AUDIT_BATCH
+    assert dlq_call.keys == (
+        "ns:queue:jobs:dlq",
+        "ns:queue:jobs:cleanup:dead_lettered",
+        "ns:queue:jobs:retention",
+        "ns:message-index",
+        "ns:queue:jobs:message:m1",
+        "ns:queue:jobs:message:m2",
+    )
+    assert dlq_call.args == ("dead_lettered", "m1", "m2")
+
+    eq_call = delete_audit_batch_call(
+        backend,
+        queue="jobs",
+        status=MessageStatus.EXPIRED,
+        message_ids=("m3",),
+    )
+    assert eq_call.keys == (
+        "ns:queue:jobs:eq",
+        "ns:queue:jobs:cleanup:expired",
+        "ns:queue:jobs:retention",
+        "ns:message-index",
+        "ns:queue:jobs:message:m3",
+    )
+    assert eq_call.args == ("expired", "m3")
+    assert "LREM" in DELETE_AUDIT_BATCH and "UNLINK" in DELETE_AUDIT_BATCH
+    assert "HDEL" in DELETE_AUDIT_BATCH and "ZREM" in DELETE_AUDIT_BATCH
+
+
 class _ClusterKeyspace:
     _cluster_mode = True
 
@@ -810,6 +849,18 @@ def test_every_cluster_single_queue_script_call_maps_all_keys_to_one_slot(
             now=10.0,
             reason="abort",
             cancelled_cleanup_ttl=30.0,
+        ),
+        delete_audit_batch_call(
+            backend,
+            queue=queue,
+            status=MessageStatus.DEAD_LETTERED,
+            message_ids=("m1", "m2"),
+        ),
+        delete_audit_batch_call(
+            backend,
+            queue=queue,
+            status=MessageStatus.EXPIRED,
+            message_ids=("m1",),
         ),
     ]
 

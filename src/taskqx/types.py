@@ -286,5 +286,18 @@ class ExpiredMessage:
     attempt: int
 
 
+@dataclass(frozen=True, slots=True)
+class AdminBatchResult:
+    """有界批量 DLQ/EQ 运维操作的结构化统计结果。"""
+
+    queue: str
+    dry_run: bool
+    matched: int
+    processed: int
+    skipped: int
+    errors: tuple[str, ...] = ()
+    message_ids: tuple[str, ...] = ()
+
+
 # Kept as a compatibility import for callers that group public models under types.
 from .config import AutoCleanupConfig, QueueConfig  # noqa: F401

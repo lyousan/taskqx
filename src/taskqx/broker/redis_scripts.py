@@ -213,7 +213,7 @@ if expires > 0 and expires <= tonumber(ARGV[1]) then
 end
 local attempt = tonumber(redis.call('HGET', KEYS[1], 'attempt')); local maximum = tonumber(redis.call('HGET', KEYS[1], 'max_attempts'))
 if attempt >= maximum then
-  redis.call('HSET', KEYS[1], 'status', 'dead_lettered', 'dead_source', 'lease_timeout', 'last_action', 'lease_timeout', 'last_delivery_id', redis.call('HGET', KEYS[1], 'delivery_id') or ''); redis.call('HDEL', KEYS[1], 'consumer_id', 'delivery_id', 'lease_token', 'claimed_at', 'lease_until'); redis.call('ZREM', KEYS[3], ARGV[3]); redis.call('LPUSH', KEYS[5], ARGV[3]); redis.call('HINCRBY', KEYS[6], 'dead_lettered_total', 1)
+  redis.call('HSET', KEYS[1], 'status', 'dead_lettered', 'dead_source', 'lease_timeout', 'failed_at', ARGV[1], 'last_action', 'lease_timeout', 'last_delivery_id', redis.call('HGET', KEYS[1], 'delivery_id') or ''); redis.call('HDEL', KEYS[1], 'consumer_id', 'delivery_id', 'lease_token', 'claimed_at', 'lease_until'); redis.call('ZREM', KEYS[3], ARGV[3]); redis.call('LPUSH', KEYS[5], ARGV[3]); redis.call('HINCRBY', KEYS[6], 'dead_lettered_total', 1)
   local dlq_ttl = tonumber(ARGV[5] or '-1')
   if dlq_ttl and dlq_ttl >= 0 then local cleanup_at = tonumber(ARGV[1]) + dlq_ttl; redis.call('HSET', KEYS[1], 'cleanup_at', cleanup_at); redis.call('ZADD', KEYS[10], cleanup_at, ARGV[3]) end
   return 2
@@ -350,7 +350,7 @@ for i = 1, (#ARGV - 4) do
       local attempt = tonumber(redis.call('HGET', msg_key, 'attempt'))
       local maximum = tonumber(redis.call('HGET', msg_key, 'max_attempts'))
       if attempt >= maximum then
-        redis.call('HSET', msg_key, 'status', 'dead_lettered', 'dead_source', 'lease_timeout', 'last_action', 'lease_timeout', 'last_delivery_id', redis.call('HGET', msg_key, 'delivery_id') or '')
+        redis.call('HSET', msg_key, 'status', 'dead_lettered', 'dead_source', 'lease_timeout', 'failed_at', ARGV[1], 'last_action', 'lease_timeout', 'last_delivery_id', redis.call('HGET', msg_key, 'delivery_id') or '')
         redis.call('HDEL', msg_key, 'consumer_id', 'delivery_id', 'lease_token', 'claimed_at', 'lease_until')
         redis.call('ZREM', KEYS[2], msg_id)
         redis.call('LPUSH', KEYS[4], msg_id)
@@ -470,4 +470,39 @@ else
   redis.call('HDEL', KEYS[1], 'cleanup_at')
 end
 return {1, 'cancelled'}
+"""
+
+# Atomically remove DLQ/EQ audit entries, matching main message hashes,
+# cleanup/retention ZSets, and (outside Cluster mode) global message-index.
+# KEYS: audit_list, cleanup_zset, retention_zset, message_index_or_sentinel, *message_keys
+# ARGV: expected_status, *message_ids
+DELETE_AUDIT_BATCH = """
+local expected = ARGV[1]
+local has_index = KEYS[4] ~= '' and KEYS[4] ~= KEYS[1]
+local output = {}
+for i = 1, (#ARGV - 1) do
+  local msg_key = KEYS[4 + i]
+  local msg_id = ARGV[1 + i]
+  local code = 0
+  local removed = redis.call('LREM', KEYS[1], 0, msg_id)
+  if removed > 0 then
+    local status = redis.call('HGET', msg_key, 'status')
+    if not status then
+      redis.call('ZREM', KEYS[2], msg_id)
+      redis.call('ZREM', KEYS[3], msg_id)
+      if has_index then redis.call('HDEL', KEYS[4], msg_id) end
+      code = 3
+    elseif status == expected then
+      redis.call('UNLINK', msg_key)
+      redis.call('ZREM', KEYS[2], msg_id)
+      redis.call('ZREM', KEYS[3], msg_id)
+      if has_index then redis.call('HDEL', KEYS[4], msg_id) end
+      code = 2
+    else
+      code = 1
+    end
+  end
+  table.insert(output, code)
+end
+return output
 """
