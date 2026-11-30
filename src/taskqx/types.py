@@ -23,6 +23,16 @@ def validate_priority(priority: Any) -> int:
     return priority
 
 
+def validate_rate_limit_key(rate_limit_key: Any) -> str | None:
+    """Validate that optional ``rate_limit_key`` is a non-empty string or ``None``."""
+
+    if rate_limit_key is None:
+        return None
+    if not isinstance(rate_limit_key, str) or not rate_limit_key:
+        raise ValidationError("rate_limit_key 必须为非空字符串或 None")
+    return rate_limit_key
+
+
 def utc_now() -> datetime:
     """返回带 UTC 时区的当前时间。"""
 
@@ -78,9 +88,11 @@ class TaskMessage:
     payload_schema_name: str | None = None
     payload_schema_version: str | None = None
     priority: int = 0
+    rate_limit_key: str | None = None
 
     def __post_init__(self) -> None:
         validate_priority(self.priority)
+        validate_rate_limit_key(self.rate_limit_key)
 
     def clone(
         self,
@@ -98,6 +110,7 @@ class TaskMessage:
         delay: timedelta | None | object = _UNSET,
         payload_type: type[Any] | None = None,
         priority: int | object = _UNSET,
+        rate_limit_key: str | None | object = _UNSET,
     ) -> SubmitRequest:
         """Return an isolated submission draft derived from this message.
 
@@ -140,6 +153,11 @@ class TaskMessage:
                 else self.payload_schema_version
             ),
             priority=self.priority if priority is _UNSET else cast(int, priority),
+            rate_limit_key=(
+                self.rate_limit_key
+                if rate_limit_key is _UNSET
+                else cast(str | None, rate_limit_key)
+            ),
         )
 
 
@@ -209,6 +227,7 @@ class SubmitRequest:
     payload_schema_name: str | None = None
     payload_schema_version: str | None = None
     priority: int = 0
+    rate_limit_key: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -318,4 +337,4 @@ class AdminBatchResult:
 
 
 # Kept as a compatibility import for callers that group public models under types.
-from .config import AutoCleanupConfig, QueueConfig  # noqa: F401
+from .config import AutoCleanupConfig, QueueConfig, RateLimitConfig  # noqa: F401

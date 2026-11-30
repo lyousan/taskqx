@@ -409,7 +409,7 @@ class RedisConsumer:
                 return None
             while (item := coordinator.pop_ready_entry()) is not None:
                 entry_id, fields = item
-                delivery = await self._broker._claim_entry(
+                delivery, throttled_reason, _ = await self._broker._claim_entry_outcome(
                     self.queue,
                     self.consumer_id,
                     self.options.lease_seconds,
@@ -418,6 +418,8 @@ class RedisConsumer:
                 )
                 if delivery is not None:
                     return delivery
+                if throttled_reason == "max_concurrency":
+                    return None
         return await self._single_shot_claim()
 
     async def __anext__(self) -> RedisDelivery:
@@ -427,7 +429,7 @@ class RedisConsumer:
                 if item is None:
                     break
                 entry_id, fields = item
-                delivery = await self._broker._claim_entry(
+                delivery, throttled_reason, _ = await self._broker._claim_entry_outcome(
                     self.queue,
                     self.consumer_id,
                     self.options.lease_seconds,
@@ -436,6 +438,10 @@ class RedisConsumer:
                 )
                 if delivery is not None:
                     return delivery
+                if throttled_reason == "max_concurrency":
+                    delay = max(self.options.poll_interval, 0.02)
+                    if await _wait_event_or_timeout(self._closed_event, delay):
+                        break
                 continue
             delivery = await self._single_shot_claim()
             if delivery is not None:

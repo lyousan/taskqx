@@ -19,6 +19,7 @@ from taskqx import (
     HandleContext,
     HandleNext,
     QueueConfig,
+    RateLimitConfig,
     RedisBroker,
     SubmitRequest,
     TaskMessage,
@@ -907,6 +908,102 @@ async def test_shared_reader_respects_paused_queue_before_and_during_blocking_re
                 await cleanup.unlink(*keys)
         finally:
             await cleanup.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.redis
+async def test_redis_worker_shared_reader_rate_limit_and_max_concurrency_no_busy_spin(
+    counted_redis_broker: tuple[RedisBroker, _CommandCountingProxy, str],
+) -> None:
+    _, proxy, namespace = counted_redis_broker
+    rl_broker = RedisBroker(
+        proxy,
+        namespace=namespace,
+        pending_recovery_seconds=0.0,
+        queues={
+            "rl-q": QueueConfig(rate_limit=RateLimitConfig(rate_per_second=1.0, burst=1)),
+            "mc-q": QueueConfig(max_concurrency=1),
+        },
+    )
+    await rl_broker.start()
+    try:
+        # 1. Rate-limited items defer cleanly to delayed and reader blocks instead of spinning.
+        for idx in range(5):
+            await rl_broker.submit(queue="rl-q", payload={"idx": idx})
+        first_done = asyncio.Event()
+        rl_seen: list[int] = []
+
+        async def rl_handler(msg: TaskMessage) -> None:
+            rl_seen.append(int(msg.payload["idx"]))
+            first_done.set()
+
+        rl_worker = rl_broker.worker(
+            "rl-q",
+            rl_handler,
+            concurrency=4,
+            options=ConsumerOptions(poll_interval=0.02),
+        )
+        await rl_worker.start()
+        try:
+            await asyncio.wait_for(first_done.wait(), timeout=2.0)
+            await asyncio.sleep(0.05)
+            proxy.reset_counts()
+            await asyncio.sleep(0.15)
+            assert proxy.counts.get("xreadgroup", 0) <= 6
+            assert (await rl_broker.observe_queue("rl-q")).delayed == 4
+            pending = await rl_broker._redis.xpending(
+                rl_broker._queue_key("rl-q", "stream"), rl_broker._group_name()
+            )
+            assert int(pending["pending"]) == 0
+        finally:
+            await asyncio.wait_for(rl_worker.close(), timeout=1.0)
+
+        # 2. max_concurrency throttles excess worker slots with bounded polling and completes all tasks.
+        for idx in range(6):
+            await rl_broker.submit(queue="mc-q", payload={"idx": idx})
+        gate_entered = asyncio.Event()
+        release_gate = asyncio.Event()
+        all_done = asyncio.Event()
+        mc_seen: list[int] = []
+
+        async def mc_handler(msg: TaskMessage) -> None:
+            idx = int(msg.payload["idx"])
+            if idx == 0 and not release_gate.is_set():
+                gate_entered.set()
+                await release_gate.wait()
+            mc_seen.append(idx)
+            if len(mc_seen) == 6:
+                all_done.set()
+
+        mc_worker = rl_broker.worker(
+            "mc-q",
+            mc_handler,
+            concurrency=4,
+            options=ConsumerOptions(poll_interval=0.02),
+        )
+        await mc_worker.start()
+        try:
+            await asyncio.wait_for(gate_entered.wait(), timeout=2.0)
+            await asyncio.sleep(0.03)
+            proxy.reset_counts()
+            await asyncio.sleep(0.12)
+            assert proxy.counts.get("xreadgroup", 0) <= 10
+            assert len(mc_seen) == 0
+            release_gate.set()
+            await asyncio.wait_for(all_done.wait(), timeout=2.0)
+        finally:
+            release_gate.set()
+            await asyncio.wait_for(mc_worker.close(), timeout=1.0)
+        stats = await rl_broker.inspect("mc-q")
+        assert (stats.acked_total, stats.dead_letters, stats.delayed, stats.ready) == (
+            6,
+            0,
+            0,
+            0,
+        )
+        assert (await rl_broker.check_consistency("mc-q")).consistent
+    finally:
+        await rl_broker.close()
 
 
 @pytest.mark.asyncio

@@ -138,4 +138,5 @@ def _request_kwargs(request: SubmitRequest) -> dict[str, Any]:
         "payload_schema_name": request.payload_schema_name,
         "payload_schema_version": request.payload_schema_version,
         "priority": request.priority,
+        "rate_limit_key": request.rate_limit_key,
     }

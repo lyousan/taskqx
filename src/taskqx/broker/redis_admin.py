@@ -662,6 +662,7 @@ class RedisAdmin:
                 "serializers",
                 "dedup-index",
                 "meta",
+                "ratelimit",
             )
         ]
         keys = [

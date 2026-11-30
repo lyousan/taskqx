@@ -25,6 +25,7 @@ _QUEUE_KINDS = (
     "stream",
     "ready",
     "priority",
+    "ratelimit",
     "stats",
     "meta",
     "dlq",
@@ -86,7 +87,7 @@ async def _snapshot_queue_key(redis: Any, key: str, kind: str) -> Any:
         ]
         groups = await _safe_xinfo_groups(redis, key)
         return ("stream", entries, groups)
-    if kind in {"stats", "meta"}:
+    if kind in {"stats", "meta", "ratelimit"}:
         return ("hash", _normalize_hash(await redis.hgetall(key)))
     if kind in {"dlq", "eq"}:
         return ("list", [_as_text(item) for item in await redis.lrange(key, 0, -1)])
@@ -113,7 +114,7 @@ async def _copy_key(
         if payload is not None:
             await restore(target_key, max(ttl_ms, 0), payload)
             return
-    if kind in {"stats", "meta"}:
+    if kind in {"stats", "meta", "ratelimit"}:
         fields = _normalize_hash(await redis.hgetall(source_key))
         if fields:
             await redis.hset(target_key, mapping=fields)

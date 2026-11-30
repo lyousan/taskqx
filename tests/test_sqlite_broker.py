@@ -692,7 +692,7 @@ async def test_sqlite_v3_migration_upgrades_v1_v2_atomically_and_builds_priority
         apply_sqlite_migrations,
     )
 
-    assert CURRENT_SQLITE_SCHEMA_VERSION == 3
+    assert CURRENT_SQLITE_SCHEMA_VERSION == 4
 
     # 1. Historical v2 database (without priority column, old idx_messages_claim) + rollback test.
     v2_db = tmp_path / "historical-v2.db"
@@ -764,7 +764,7 @@ async def test_sqlite_v3_migration_upgrades_v1_v2_atomically_and_builds_priority
         ).fetchone()
         assert ver_row is not None and ver_row[0] == "2"
 
-    # Now open with SQLiteBroker -> resumes & upgrades cleanly to v3.
+    # Now open with SQLiteBroker -> resumes & upgrades cleanly through v3 to current version.
     async with SQLiteBroker(v2_db) as broker:
         assert broker._connection is not None
         ver_row = await (
@@ -772,7 +772,7 @@ async def test_sqlite_v3_migration_upgrades_v1_v2_atomically_and_builds_priority
                 "SELECT value FROM taskqx_schema WHERE key='version'"
             )
         ).fetchone()
-        assert ver_row is not None and ver_row[0] == "3"
+        assert ver_row is not None and ver_row[0] == str(CURRENT_SQLITE_SCHEMA_VERSION)
         idx_info = await (
             await broker._connection.execute("PRAGMA index_xinfo(idx_messages_claim)")
         ).fetchall()
@@ -874,8 +874,150 @@ async def test_sqlite_v3_migration_upgrades_v1_v2_atomically_and_builds_priority
                 "SELECT value FROM taskqx_schema WHERE key='version'"
             )
         ).fetchone()
-        assert ver_row is not None and ver_row[0] == "3"
+        assert ver_row is not None and ver_row[0] == str(CURRENT_SQLITE_SCHEMA_VERSION)
         assert (await v1_broker.health_check()).healthy is True
         high_v1 = await v1_broker.submit(queue="jobs", payload={"v": "hi"}, priority=1)
         assert (await receive(v1_broker)).message.id == high_v1.message_id
         assert (await receive(v1_broker)).message.id == "legacy-v1"
+
+
+@pytest.mark.asyncio
+async def test_sqlite_v4_migration_upgrades_v3_atomically_and_adds_rate_limit_schema(
+    tmp_path,
+) -> None:  # type: ignore[no-untyped-def]
+    import json
+
+    import aiosqlite
+
+    from taskqx.broker.sqlite_migrations import (
+        CURRENT_SQLITE_SCHEMA_VERSION,
+        apply_sqlite_migrations,
+    )
+
+    assert CURRENT_SQLITE_SCHEMA_VERSION == 4
+    v3_db = tmp_path / "historical-v3.db"
+    conn = sqlite3.connect(v3_db)
+    conn.executescript("""
+        CREATE TABLE messages (
+            id TEXT PRIMARY KEY, queue TEXT NOT NULL, envelope BLOB NOT NULL,
+            serializer_name TEXT NOT NULL DEFAULT 'json', serializer_version TEXT NOT NULL DEFAULT '1',
+            status TEXT NOT NULL, attempt INTEGER NOT NULL, max_attempts INTEGER NOT NULL,
+            created_at REAL NOT NULL, available_at REAL, expires_at REAL, consumer_id TEXT,
+            delivery_id TEXT, lease_token TEXT, claimed_at REAL, lease_until REAL,
+            last_action TEXT, last_reason TEXT, acked_at REAL, retention_until REAL,
+            cleanup_at REAL, workflow_id TEXT, parent_id TEXT,
+            payload_pruned INTEGER NOT NULL DEFAULT 0,
+            priority INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX idx_messages_claim ON messages(queue, status, priority DESC, created_at, id);
+        CREATE INDEX idx_messages_lease ON messages(status, lease_until);
+        CREATE INDEX idx_messages_expiry ON messages(status, expires_at);
+        CREATE TABLE dedup_records (
+            scope TEXT NOT NULL, dedup_key TEXT NOT NULL, message_id TEXT NOT NULL,
+            expires_at REAL NOT NULL, PRIMARY KEY(scope, dedup_key)
+        );
+        CREATE TABLE dead_letters (
+            message_id TEXT PRIMARY KEY, queue TEXT NOT NULL, attempt INTEGER NOT NULL,
+            reason TEXT, source TEXT NOT NULL, failed_at REAL NOT NULL,
+            error_type TEXT, traceback TEXT
+        );
+        CREATE TABLE expired_messages (
+            message_id TEXT PRIMARY KEY, queue TEXT NOT NULL, attempt INTEGER NOT NULL,
+            status_at_expiry TEXT NOT NULL, expired_at REAL NOT NULL
+        );
+        CREATE TABLE queue_counters (
+            queue TEXT PRIMARY KEY, submitted_total INTEGER NOT NULL DEFAULT 0,
+            acked_total INTEGER NOT NULL DEFAULT 0, retried_total INTEGER NOT NULL DEFAULT 0,
+            reclaimed_total INTEGER NOT NULL DEFAULT 0, dead_lettered_total INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE taskqx_schema (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT INTO taskqx_schema(key, value) VALUES ('version', '3');
+        CREATE TABLE taskqx_schema_migrations (version INTEGER PRIMARY KEY, applied_at REAL NOT NULL);
+        INSERT INTO taskqx_schema_migrations(version, applied_at) VALUES (2, 100.0), (3, 100.0);
+    """)
+    legacy_envelope = json.dumps(
+        {
+            "id": "legacy-v3",
+            "queue": "jobs",
+            "payload": {"v": 3},
+            "metadata": {},
+            "dedup_key": None,
+            "dedup_scope": None,
+            "workflow_id": None,
+            "parent_id": None,
+            "created_at": 100.0,
+            "available_at": None,
+            "expires_at": None,
+            "max_attempts": 3,
+            "priority": 0,
+        }
+    ).encode("utf-8")
+    conn.execute(
+        "INSERT INTO messages (id, queue, envelope, status, attempt, max_attempts, created_at) "
+        "VALUES (?, ?, ?, 'ready', 0, 3, 100.0)",
+        ("legacy-v3", "jobs", legacy_envelope),
+    )
+    conn.commit()
+    conn.close()
+
+    async with aiosqlite.connect(v3_db, isolation_level=None) as async_conn:
+        with pytest.raises(RuntimeError, match="injected SQLite migration failure"):
+            await apply_sqlite_migrations(async_conn, fail_at_version=4)
+        cols = {
+            row[1]
+            for row in await (
+                await async_conn.execute("PRAGMA table_info(messages)")
+            ).fetchall()
+        }
+        assert "rate_limit_key" not in cols
+        rl_table = await (
+            await async_conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='queue_rate_limits'"
+            )
+        ).fetchone()
+        assert rl_table is None
+        ver_row = await (
+            await async_conn.execute(
+                "SELECT value FROM taskqx_schema WHERE key='version'"
+            )
+        ).fetchone()
+        assert ver_row is not None and ver_row[0] == "3"
+
+    async with SQLiteBroker(v3_db) as broker:
+        assert broker._connection is not None
+        cols = {
+            row[1]
+            for row in await (
+                await broker._connection.execute("PRAGMA table_info(messages)")
+            ).fetchall()
+        }
+        assert "rate_limit_key" in cols
+        rl_table = await (
+            await broker._connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='queue_rate_limits'"
+            )
+        ).fetchone()
+        assert rl_table is not None
+        ver_row = await (
+            await broker._connection.execute(
+                "SELECT value FROM taskqx_schema WHERE key='version'"
+            )
+        ).fetchone()
+        assert ver_row is not None and ver_row[0] == "4"
+        assert (await broker.health_check()).healthy is True
+
+        d = await receive(broker)
+        assert d.message.id == "legacy-v3"
+        assert d.message.rate_limit_key is None
+        await d.ack()
+
+        # delete_queue removes queue_rate_limits entries for that queue only.
+        await broker._connection.execute(
+            "INSERT INTO queue_rate_limits VALUES ('jobs', '__queue__', 1.0, 100.0), ('other', '__queue__', 1.0, 100.0)"
+        )
+        await broker._connection.commit()
+        await broker.admin.delete_queue("jobs")
+        rows = await (
+            await broker._connection.execute("SELECT queue FROM queue_rate_limits")
+        ).fetchall()
+        assert [row[0] for row in rows] == ["other"]

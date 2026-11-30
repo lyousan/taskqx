@@ -148,8 +148,8 @@ class SQLiteSubmissionStore:
         await cursor.execute(
             """
             INSERT INTO messages (id, queue, envelope, serializer_name, serializer_version, status, attempt,
-                max_attempts, created_at, available_at, expires_at, workflow_id, parent_id, priority)
-            VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)
+                max_attempts, created_at, available_at, expires_at, workflow_id, parent_id, priority, rate_limit_key)
+            VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 submission.message_id,
@@ -169,6 +169,7 @@ class SQLiteSubmissionStore:
                 submission.workflow_id,
                 submission.parent_id,
                 submission.priority,
+                submission.rate_limit_key,
             ),
         )
         await broker._counter(cursor, submission.queue, "submitted_total")
