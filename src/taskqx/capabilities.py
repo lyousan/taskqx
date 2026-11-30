@@ -32,6 +32,9 @@ class BackendCapabilities:
     paginated_observation: bool = False
     stable_pagination_cursors: bool = False
     message_status_filter: bool = False
+    cross_queue_atomic_batch: bool = True
+    cross_queue_replay: bool = True
+    global_dedup: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,3 +47,5 @@ class SubmissionCapabilities:
     atomic_submit: bool
     batch_submit: bool
     batch_atomic: bool = False
+    cross_queue_batch_atomic: bool = True
+    global_dedup: bool = True

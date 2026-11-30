@@ -34,31 +34,31 @@ return output
 # Replay scripts move the message hash to the target queue and update the global
 # lookup index. They require one source and one target queue keyspace.
 REPLAY_DEAD_LETTER = """
-if ARGV[7] == '0' and KEYS[7] ~= '' then local current = redis.call('GET', KEYS[7]); if current and current ~= ARGV[1] then return -1 end end
+if ARGV[7] == '0' and KEYS[7] ~= '' and KEYS[7] ~= KEYS[1] then local current = redis.call('GET', KEYS[7]); if current and current ~= ARGV[1] then return -1 end end
 local fields = redis.call('HGETALL', KEYS[1])
 if #fields == 0 or redis.call('LREM', KEYS[2], 1, ARGV[1]) == 0 then return 0 end
-if ARGV[7] == '0' then if KEYS[6] ~= '' and redis.call('GET', KEYS[6]) == ARGV[1] then redis.call('DEL', KEYS[6]) end; if KEYS[7] ~= '' then redis.call('SET', KEYS[7], ARGV[1], 'PX', ARGV[8]) end end
+if ARGV[7] == '0' then if KEYS[6] ~= '' and KEYS[6] ~= KEYS[1] and redis.call('GET', KEYS[6]) == ARGV[1] then redis.call('DEL', KEYS[6]) end; if KEYS[7] ~= '' and KEYS[7] ~= KEYS[1] then redis.call('SET', KEYS[7], ARGV[1], 'PX', ARGV[8]) end end
 if KEYS[8] ~= KEYS[1] then redis.call('HSET', KEYS[8], unpack(fields)); redis.call('DEL', KEYS[1]) end
 local entry = redis.call('XADD', KEYS[3], '*', 'message_id', ARGV[1], 'envelope', ARGV[2])
 redis.call('HSET', KEYS[8], 'envelope', ARGV[2], 'queue', ARGV[3], 'status', 'ready', 'entry_id', entry, 'attempt', ARGV[4], 'last_action', 'replayed')
 redis.call('HDEL', KEYS[8], 'cleanup_at'); redis.call('PERSIST', KEYS[8])
 if KEYS[10] and KEYS[10] ~= '' then redis.call('ZREM', KEYS[10], ARGV[1]) end
-redis.call('HSET', KEYS[9], ARGV[1], ARGV[3])
+if KEYS[9] ~= '' and KEYS[9] ~= KEYS[1] then redis.call('HSET', KEYS[9], ARGV[1], ARGV[3]) end
 if ARGV[5] ~= '0' then redis.call('ZADD', KEYS[4], ARGV[5], ARGV[1]) end
 redis.call('ZADD', KEYS[5], ARGV[6], ARGV[1]); return 1
 """
 
 REPLAY_EXPIRED = """
-if ARGV[5] == '0' and KEYS[7] ~= '' then local current = redis.call('GET', KEYS[7]); if current and current ~= ARGV[1] then return -1 end end
+if ARGV[5] == '0' and KEYS[7] ~= '' and KEYS[7] ~= KEYS[1] then local current = redis.call('GET', KEYS[7]); if current and current ~= ARGV[1] then return -1 end end
 local fields = redis.call('HGETALL', KEYS[1])
 if #fields == 0 or redis.call('LREM', KEYS[2], 1, ARGV[1]) == 0 then return 0 end
-if ARGV[5] == '0' then if KEYS[6] ~= '' and redis.call('GET', KEYS[6]) == ARGV[1] then redis.call('DEL', KEYS[6]) end; if KEYS[7] ~= '' then redis.call('SET', KEYS[7], ARGV[1], 'PX', ARGV[6]) end end
+if ARGV[5] == '0' then if KEYS[6] ~= '' and KEYS[6] ~= KEYS[1] and redis.call('GET', KEYS[6]) == ARGV[1] then redis.call('DEL', KEYS[6]) end; if KEYS[7] ~= '' and KEYS[7] ~= KEYS[1] then redis.call('SET', KEYS[7], ARGV[1], 'PX', ARGV[6]) end end
 if KEYS[8] ~= KEYS[1] then redis.call('HSET', KEYS[8], unpack(fields)); redis.call('DEL', KEYS[1]) end
 local entry = redis.call('XADD', KEYS[3], '*', 'message_id', ARGV[1], 'envelope', ARGV[2])
 redis.call('HSET', KEYS[8], 'envelope', ARGV[2], 'queue', ARGV[7], 'status', 'ready', 'entry_id', entry, 'expires_at', ARGV[3], 'last_action', 'replayed')
 redis.call('HDEL', KEYS[8], 'cleanup_at'); redis.call('PERSIST', KEYS[8])
 if KEYS[10] and KEYS[10] ~= '' then redis.call('ZREM', KEYS[10], ARGV[1]) end
-redis.call('HSET', KEYS[9], ARGV[1], ARGV[7])
+if KEYS[9] ~= '' and KEYS[9] ~= KEYS[1] then redis.call('HSET', KEYS[9], ARGV[1], ARGV[7]) end
 if ARGV[3] ~= '0' then redis.call('ZADD', KEYS[4], ARGV[3], ARGV[1]) end
 redis.call('ZADD', KEYS[5], ARGV[4], ARGV[1]); return 1
 """
@@ -149,7 +149,7 @@ if ARGV[1] == 'ack' then
   redis.call('XACK', KEYS[4], ARGV[8], entry); redis.call('XDEL', KEYS[4], entry); redis.call('ZREM', KEYS[3], ARGV[5])
   local ack_ttl = tonumber(ARGV[12] or '-1')
   if ack_ttl == 0 then
-    redis.call('UNLINK', KEYS[1]); redis.call('HDEL', KEYS[14], ARGV[5]); redis.call('ZREM', KEYS[10], ARGV[5]); redis.call('ZREM', KEYS[11], ARGV[5])
+    redis.call('UNLINK', KEYS[1]); if KEYS[14] then redis.call('HDEL', KEYS[14], ARGV[5]) end; redis.call('ZREM', KEYS[10], ARGV[5]); redis.call('ZREM', KEYS[11], ARGV[5])
   else
     redis.call('HSET', KEYS[1], 'status', 'acked', 'last_action', 'ack', 'last_delivery_id', ARGV[2], 'acked_at', ARGV[4]); redis.call('HDEL', KEYS[1], 'consumer_id', 'delivery_id', 'lease_token', 'claimed_at', 'lease_until')
     local tombstone_ttl = tonumber(ARGV[11])
@@ -407,7 +407,8 @@ return pruned
 # ARGV: now, expected_status, *message_ids
 CLEANUP_TERMINAL = """
 local now = tonumber(ARGV[1]); local expected = ARGV[2]; local cleaned = 0
-local has_audit = (expected == 'dead_lettered' or expected == 'expired') and KEYS[3] ~= ''
+local has_audit = (expected == 'dead_lettered' or expected == 'expired') and KEYS[3] ~= '' and KEYS[3] ~= KEYS[1]
+local has_index = KEYS[4] ~= '' and KEYS[4] ~= KEYS[1]
 for i = 1, (#ARGV - 2) do
   local msg_key = KEYS[4 + i]; local msg_id = ARGV[2 + i]
   local status = redis.call('HGET', msg_key, 'status')
@@ -415,7 +416,8 @@ for i = 1, (#ARGV - 2) do
     if has_audit then redis.call('LREM', KEYS[3], -1, msg_id) end
     local removed_z = redis.call('ZREM', KEYS[1], msg_id)
     redis.call('ZREM', KEYS[2], msg_id)
-    local removed_idx = redis.call('HDEL', KEYS[4], msg_id)
+    local removed_idx = 0
+    if has_index then removed_idx = redis.call('HDEL', KEYS[4], msg_id) end
     if removed_z > 0 or removed_idx > 0 then cleaned = cleaned + 1 end
   elseif status ~= expected then
     redis.call('ZREM', KEYS[1], msg_id)
@@ -426,7 +428,7 @@ for i = 1, (#ARGV - 2) do
     elseif cleanup_at <= now then
       if has_audit then redis.call('LREM', KEYS[3], -1, msg_id) end
       redis.call('UNLINK', msg_key)
-      redis.call('HDEL', KEYS[4], msg_id)
+      if has_index then redis.call('HDEL', KEYS[4], msg_id) end
       redis.call('ZREM', KEYS[1], msg_id)
       redis.call('ZREM', KEYS[2], msg_id)
       cleaned = cleaned + 1

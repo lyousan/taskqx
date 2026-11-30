@@ -1,7 +1,11 @@
-# Redis backend（v0.3）
+# Redis backend（v0.3+）
 
-`RedisBroker` 当前仅面向 Redis standalone，使用 `redis.asyncio`。Sentinel 与 Cluster
-后续如有需求将通过不同 backend 提供。每个逻辑队列拥有一个 Stream 和固定 Consumer Group：消费者以 `XREADGROUP` 领取新消息；
+`RedisBroker` 使用 `redis.asyncio`，支持三种生产拓扑模式：
+- Standalone：`RedisBroker(redis)` / `RedisBroker.from_url(...)`（默认 keyspace v2）；
+- Sentinel：`RedisBroker.from_sentinel(sentinels, service_name, ...)`，基于 `redis.asyncio.sentinel.Sentinel` 发现主节点，主从故障切换期间 `SentinelConnectionPool` 自动切换新主节点并配合 `TaskWorker` 退避重试与 `EVALSHA` / `NOSCRIPT` 自动重载恢复消费；
+- Redis Cluster 同槽 keyspace 模式：`RedisBroker(..., cluster_mode=True)`（keyspace v3）。每个逻辑队列使用 `{<namespace>:queue:<queue>}` hash tag，确保队列消息 Hash、Stream、ready/leases/delayed/expiry/retention/cleanup ZSet、dlq/eq List、stats Hash、`serializers` Set、`dedup-index` ZSet 及队列内 exact dedup 键全部落入同一 Redis Cluster hash slot。
+
+每个逻辑队列拥有一个 Stream 和固定 Consumer Group：消费者以 `XREADGROUP` 领取新消息；
 当前 Stream entry ID 仅是投递记录，业务身份始终是稳定的 `message_id`。
 
 提交、ACK、Retry、Reject 通过 Lua（统一以 `EVALSHA` 缓存执行并在遇到 `NOSCRIPT` 时通过 `SCRIPT LOAD` 自动重载；
@@ -30,8 +34,16 @@ Stream；旧 entry ID 不能再 claim，防止进程在该窗口崩溃造成 PEL
 按 `RedisBroker(..., maintenance_batch_size=100)`（或显式 `batch_size`）分页拉取 `delayed`、`expiry`、
 `leases` 与 `retention`，每类在单轮内通过一次批量 Lua 脚本最多推进 `batch_size` 条记录；超时 lease
 会重新入 Stream 或进入 DLQ，到期消息进入 EQ。
-当前 backend 不支持 Sentinel 或 Redis Cluster，不承诺对应拓扑下的连接、故障转移或
-跨槽 Lua 原子性。
+
+## Redis Cluster 能力边界与 Keyspace 迁移
+
+在 `cluster_mode=True` 下，单条与单队列 Lua 脚本绝不混合访问不同 slot 的 key：
+- 全局 `<namespace>:message-index` 不再混入单队列 Lua 脚本（`FINISH`、`CLEANUP_TERMINAL` 与同队列 `REPLAY_*` 改为可恢复的两阶段更新）；
+- `BackendCapabilities` 与 `SubmissionCapabilities` 明确声明 `cross_queue_atomic_batch=False`、`cross_queue_replay=False` 与 `global_dedup=False`：
+  - `submit_many(..., atomic=True)` 若跨多个 queue 会显式抛出 `UnsupportedCapabilityError`（单队列原子提交与跨队列 `atomic=False` 仍正常支持）；
+  - `admin.replay_dead_letter` / `admin.replay_expired` 若指定不同 `target_queue` 会显式抛出 `UnsupportedCapabilityError`；
+  - 默认 exact dedup 按 queue 同槽路由（`{<namespace>:queue:<queue>}:dedup:<scope_hash>:<key_hash>`）；向 `cluster_mode=True` 传入 `global_dedup=True` 或未开启 `cluster_mode=True` 的 Redis `SubmissionStore` 会抛出 `UnsupportedCapabilityError`。
+- 从 Standalone（keyspace v1/v2）迁移至 Cluster（keyspace v3）时，须先停止写入方，再通过 `await broker.migrate_keyspace(dry_run=True, target_version="3")` 或 `taskqx --redis-url ... --namespace ... redis migrate-keyspace --target-version 3 [--apply --yes]` 执行干跑预览、冲突校验与可中断恢复迁移。
 
 `inspect()` 从 `ready` ZSet 读取 READY 数量与最早可消费时间，不扫描整个 Stream 或对
 每个 entry 再读取一次消息 Hash。`health_check()` 通过 `<namespace>:queues`、队列级序列化器集合

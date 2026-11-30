@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from ..admin import resolve_replay_dedup_mode
-from ..errors import ValidationError
+from ..errors import UnsupportedCapabilityError, ValidationError
 from ..pagination import decode_cursor, encode_cursor, validate_page_limit
 from ..payloads import PAYLOAD_UNSET
 from ..types import (
@@ -209,7 +209,14 @@ class RedisAdmin:
             *dedup_keys,
         ]
         for start in range(0, len(keys), chunk_size):
-            await self._broker._redis.unlink(*keys[start : start + chunk_size])
+            batch = keys[start : start + chunk_size]
+            try:
+                await self._broker._redis.unlink(*batch)
+            except Exception as exc:
+                if "CROSSSLOT" not in str(exc).upper():
+                    raise
+                for key in batch:
+                    await self._broker._redis.unlink(key)
         await self._broker._redis.srem(self._broker._queue_catalog_key(), queue)
         if message_ids:
             ids = list(message_ids)
@@ -223,19 +230,25 @@ class RedisAdmin:
     async def _scan_queue_message_ids(
         self, queue: str, *, chunk_size: int
     ) -> set[str]:
-        pattern = f"{self._broker._namespace}:queue:{queue}:message:*"
+        pattern = self._broker._message_key_pattern(queue)
         scan = getattr(self._broker._redis, "scan", None)
         if not callable(scan):
             return {
                 _as_text(raw_key).rsplit(":", 1)[-1]
                 async for raw_key in self._broker._redis.scan_iter(match=pattern)
             }
-        cursor = 0
+        cursor: Any = 0
         message_ids: set[str] = set()
         while True:
             cursor, batch = await scan(cursor=cursor, match=pattern, count=chunk_size)
             for raw_key in batch:
                 message_ids.add(_as_text(raw_key).rsplit(":", 1)[-1])
+            if isinstance(cursor, Mapping):
+                # RedisCluster.scan returns {node: int_cursor}; delegate full walk to scan_iter.
+                if any(val != 0 for val in cursor.values()):
+                    async for raw_key in self._broker._redis.scan_iter(match=pattern):
+                        message_ids.add(_as_text(raw_key).rsplit(":", 1)[-1])
+                break
             if cursor == 0:
                 break
         return message_ids
@@ -264,7 +277,14 @@ class RedisAdmin:
             if not candidates:
                 break
             if callable(mget):
-                values = await mget(candidates)
+                try:
+                    values = await mget(candidates)
+                except Exception as exc:
+                    if "CROSSSLOT" not in str(exc).upper():
+                        raise
+                    values = [
+                        await self._broker._redis.get(key) for key in candidates
+                    ]
             else:
                 values = [await self._broker._redis.get(key) for key in candidates]
             for key, raw_owner in zip(candidates, values, strict=True):
@@ -279,6 +299,7 @@ class RedisAdmin:
         self,
         message: TaskMessage,
         *,
+        source_queue: str,
         reuse_dedup: bool,
         dedup_scope: str | None,
         dedup_key: str | None,
@@ -288,7 +309,9 @@ class RedisAdmin:
             dedup_scope is not None or dedup_key is not None or dedup_ttl is not None
         )
         old_key = (
-            self._broker._dedup_key(message.dedup_scope, message.dedup_key)
+            self._broker._dedup_key(
+                message.dedup_scope, message.dedup_key, queue=source_queue
+            )
             if message.dedup_key is not None and message.dedup_scope is not None
             else ""
         )
@@ -313,7 +336,7 @@ class RedisAdmin:
         return (
             replace(message, dedup_scope=dedup_scope, dedup_key=dedup_key),
             old_key,
-            self._broker._dedup_key(dedup_scope, dedup_key),
+            self._broker._dedup_key(dedup_scope, dedup_key, queue=message.queue),
             int(ttl.total_seconds() * 1000),
             False,
         )
@@ -342,18 +365,31 @@ class RedisAdmin:
             or dedup_key is not None
             or dedup_ttl is not None,
         )
+        if (
+            self._broker._cluster_mode
+            and target_queue is not None
+            and target_queue != queue
+        ):
+            raise UnsupportedCapabilityError(
+                "Cluster 模式下 replay_dead_letter 不支持跨队列目标 target_queue"
+            )
         data = await self._broker._redis.hgetall(
             self._broker._message_key(queue, message_id)
         )
         if not data:
             raise ValidationError("未找到指定死信")
+        resolved_target = target_queue or data["queue"]
+        if self._broker._cluster_mode and resolved_target != queue:
+            raise UnsupportedCapabilityError(
+                "Cluster 模式下 replay_dead_letter 不支持跨队列目标 target_queue"
+            )
         message = self._broker._reconstruct_replay_message(
             self._broker._decode(
                 data["envelope"],
                 data.get("serializer_name"),
                 data.get("serializer_version"),
             ),
-            queue=target_queue or data["queue"],
+            queue=resolved_target,
             payload=payload
             if replace_payload or payload is not None
             else PAYLOAD_UNSET,
@@ -362,6 +398,7 @@ class RedisAdmin:
         )
         message, old_key, new_key, ttl, keep = self._replay_dedup(
             message,
+            source_queue=queue,
             reuse_dedup=mode == "keep",
             dedup_scope=dedup_scope,
             dedup_key=dedup_key,
@@ -389,6 +426,7 @@ class RedisAdmin:
         await self._sync_replay_indexes(
             source_queue=queue,
             target_queue=message.queue,
+            message_id=message_id,
             data=data,
             now_ts=now_ts,
             old_key=old_key,
@@ -419,22 +457,36 @@ class RedisAdmin:
             or dedup_key is not None
             or dedup_ttl is not None,
         )
+        if (
+            self._broker._cluster_mode
+            and target_queue is not None
+            and target_queue != queue
+        ):
+            raise UnsupportedCapabilityError(
+                "Cluster 模式下 replay_expired 不支持跨队列目标 target_queue"
+            )
         data = await self._broker._redis.hgetall(
             self._broker._message_key(queue, message_id)
         )
         if not data:
             raise ValidationError("未找到指定过期消息")
+        resolved_target = target_queue or data["queue"]
+        if self._broker._cluster_mode and resolved_target != queue:
+            raise UnsupportedCapabilityError(
+                "Cluster 模式下 replay_expired 不支持跨队列目标 target_queue"
+            )
         message = self._broker._reconstruct_replay_message(
             self._broker._decode(
                 data["envelope"],
                 data.get("serializer_name"),
                 data.get("serializer_version"),
             ),
-            queue=target_queue or data["queue"],
+            queue=resolved_target,
             expires_at=expires_at,
         )
         message, old_key, new_key, ttl, keep = self._replay_dedup(
             message,
+            source_queue=queue,
             reuse_dedup=mode == "keep",
             dedup_scope=dedup_scope,
             dedup_key=dedup_key,
@@ -461,6 +513,7 @@ class RedisAdmin:
         await self._sync_replay_indexes(
             source_queue=queue,
             target_queue=message.queue,
+            message_id=message_id,
             data=data,
             now_ts=now_ts,
             old_key=old_key,
@@ -474,6 +527,7 @@ class RedisAdmin:
         *,
         source_queue: str,
         target_queue: str,
+        message_id: str,
         data: Mapping[str, str],
         now_ts: float,
         old_key: str,
@@ -481,6 +535,10 @@ class RedisAdmin:
         keep: bool,
         ttl_ms: int,
     ) -> None:
+        if self._broker._cluster_mode:
+            await self._broker._redis.hset(
+                self._broker._message_index_key(), message_id, target_queue
+            )
         raw_name = data.get("serializer_name")
         raw_version = data.get("serializer_version")
         if raw_name and raw_version:

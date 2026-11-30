@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, Protocol
 
-from ..errors import ValidationError
+from ..errors import UnsupportedCapabilityError, ValidationError
 from ..middleware import Middleware
 from ..types import BatchSubmitItemResult, SubmitRequest, SubmitResult, TaskMessage
 from .base import PreparedSubmission
@@ -72,6 +72,16 @@ class SubmissionService:
         ]
         for _, message in prepared_messages:
             await self._owner.middleware.emit("before_submit", message)
+        distinct_queues = {prepared.queue for prepared, _ in prepared_messages}
+        owner_capabilities = getattr(self._owner, "capabilities", None)
+        if (
+            len(distinct_queues) > 1
+            and owner_capabilities is not None
+            and not getattr(owner_capabilities, "cross_queue_atomic_batch", True)
+        ):
+            raise UnsupportedCapabilityError(
+                "当前 backend 不支持跨队列原子 submit_many"
+            )
         profiles = {
             self._owner._queue_submission_profiles.get(prepared.queue, "default")
             for prepared, _ in prepared_messages
@@ -81,6 +91,15 @@ class SubmissionService:
         atomic_results: list[SubmitResult] = []
         if prepared_messages:
             store = self._owner._submission_store_for(prepared_messages[0][0].queue)
+            store_capabilities = getattr(store, "capabilities", None)
+            if (
+                len(distinct_queues) > 1
+                and store_capabilities is not None
+                and not getattr(store_capabilities, "cross_queue_batch_atomic", True)
+            ):
+                raise UnsupportedCapabilityError(
+                    "当前 SubmissionStore 不支持跨队列原子 submit_many"
+                )
             atomic_results = await store.submit_many(
                 [prepared for prepared, _ in prepared_messages]
             )
