@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.2
+
+- 新增终态消息自动清理能力（[`AutoCleanupConfig`](src/taskqx/config.py) 默认开启）：
+  - `ACKED` 默认在 5 分钟 tombstone 剪枝后于 1 小时后永久删除消息与索引（累计计数保留），支持 `acked_ttl=timedelta(0)` 立即删除及 `0 < acked_ttl <= ack_tombstone_ttl` 跳过剪枝直接删除。
+  - 支持在全局与单队列 `QueueConfig(auto_cleanup=...)` 按状态独立配置 `expired_ttl`、`dead_lettered_ttl` 或关闭清理，replay 后的消息自动清除清理标记。
+  - Redis 为已 ACK hash 设置原生 `PEXPIRE` 兜底，并在热路径按 `interval` 节流异步执行有界批量 `CLEANUP_TERMINAL`（`UNLINK` + `HDEL` + `LREM -1`）；SQLite 在 `claim()` 内按 `interval` 节流执行有界批量删除，同时提供 `broker.cleanup()` 手动入口。
+- 修复冒号持久名称校验测试（允许中间冒号、拒绝前导/纯冒号）与 CI `--extra tui` 依赖配置。
+
 ## 0.7.0.dev0 (unreleased)
 
 - 新增独立 `BackendScheduler` 与 broker `scheduler()`：在无 Worker、claim 或 inspect 活动时持续推进 DELAYED due、expiry、lease reclaim 和 ACK tombstone；多实例 tick 保持幂等，失败保留 traceback 并在后续 interval 重试。
