@@ -40,7 +40,12 @@ class SubmissionService:
         self._prepare = prepare
 
     async def submit(self, **kwargs: Any) -> SubmitResult:
-        prepared, message = await self._prepare(**kwargs)
+        return await self.submit_request(SubmitRequest(**kwargs))
+
+    async def submit_request(self, request: SubmitRequest) -> SubmitResult:
+        """Submit one normalized draft through the existing atomic boundary."""
+
+        prepared, message = await self._prepare_request(request)
         await self._owner.middleware.emit("before_submit", message)
         result = await self._owner._submission_store_for(prepared.queue).submit(
             prepared
@@ -48,10 +53,16 @@ class SubmissionService:
         await self._owner._record_submitted(prepared, message, result)
         return result
 
-    async def submit_request(self, request: SubmitRequest) -> SubmitResult:
-        """Submit one normalized draft through the existing atomic boundary."""
-
-        return await self.submit(**_request_kwargs(request))
+    async def _prepare_request(
+        self, request: SubmitRequest
+    ) -> tuple[PreparedSubmission, TaskMessage]:
+        if not isinstance(request, SubmitRequest):
+            raise ValidationError("submit 只接受 SubmitRequest 或关键字参数")
+        ensure_open = getattr(self._owner, "_ensure_open", None)
+        if callable(ensure_open):
+            ensure_open()
+        draft = await self._owner.middleware.apply_submit_interceptors(request)
+        return await self._prepare(**_request_kwargs(draft))
 
     async def submit_many(
         self, messages: list[SubmitRequest], *, atomic: bool
@@ -60,7 +71,7 @@ class SubmissionService:
             results: list[BatchSubmitItemResult] = []
             for index, request in enumerate(messages):
                 try:
-                    result = await self.submit(**_request_kwargs(request))
+                    result = await self.submit_request(request)
                 except Exception as exc:  # noqa: BLE001 - a failed item must not abort later items.
                     results.append(BatchSubmitItemResult(index=index, error=exc))
                 else:
@@ -68,7 +79,7 @@ class SubmissionService:
             return results
 
         prepared_messages = [
-            await self._prepare(**_request_kwargs(request)) for request in messages
+            await self._prepare_request(request) for request in messages
         ]
         for _, message in prepared_messages:
             await self._owner.middleware.emit("before_submit", message)

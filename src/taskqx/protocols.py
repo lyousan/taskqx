@@ -26,6 +26,7 @@ from .types import (
 )
 
 if TYPE_CHECKING:
+    from .middleware import AroundHandleInterceptor
     from .retry import RetryPolicy
     from .worker import Handler, TaskWorker
 
@@ -123,6 +124,7 @@ class TaskBroker(Protocol):
         heartbeat_seconds: float | None = None,
         payload_type: type[Any] | None = None,
         handler_timeout: float | timedelta | None = None,
+        around_handle: Iterable[AroundHandleInterceptor] | None = None,
     ) -> TaskWorker: ...
     async def run(
         self,
@@ -138,6 +140,7 @@ class TaskBroker(Protocol):
         handler_timeout: float | timedelta | None = None,
         shutdown_timeout: float | timedelta | None = None,
         handle_signals: bool = False,
+        around_handle: Iterable[AroundHandleInterceptor] | None = None,
     ) -> None: ...
     async def inspect(self, queue: str) -> QueueStats: ...
     async def inspect_message(self, message_id: str) -> TaskMessage | None: ...

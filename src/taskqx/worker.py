@@ -8,7 +8,7 @@ import logging
 import random
 import signal
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import replace
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
@@ -24,6 +24,14 @@ from .errors import (
     RejectMessage,
     RetryableError,
     ValidationError,
+)
+from .middleware import (
+    AroundHandleInterceptor,
+    HandleContext,
+    run_around_handle,
+)
+from .middleware import (
+    _validate_interceptors as _validate_middleware_interceptors,
 )
 from .observability import metric
 from .payloads import decode_payload
@@ -62,6 +70,7 @@ class TaskWorker:
         heartbeat_seconds: float | None = None,
         payload_type: type[Any] | None = None,
         handler_timeout: float | timedelta | None = None,
+        around_handle: Iterable[AroundHandleInterceptor] | None = None,
     ) -> None:
         if concurrency < 1:
             raise ValidationError("concurrency 必须大于等于 1")
@@ -93,6 +102,31 @@ class TaskWorker:
         self._closing_done = asyncio.Event()
         self._consumers: list[TaskConsumer] = []
         self._tasks: list[asyncio.Task[None]] = []
+        self._around_handle: list[AroundHandleInterceptor] = (
+            _validate_middleware_interceptors(around_handle, label="around_handle")
+            if around_handle is not None
+            else []
+        )
+
+    @property
+    def around_handle_interceptors(self) -> tuple[AroundHandleInterceptor, ...]:
+        """返回在 Worker 侧注册的 around_handle 拦截器只读快照。"""
+
+        return tuple(self._around_handle)
+
+    def add_around_handle(self, interceptor: AroundHandleInterceptor) -> None:
+        """在启动前注册一个包裹 handler 执行的 around_handle 拦截器。"""
+
+        if self._tasks or self._closed:
+            raise ValidationError("Worker 启动或关闭后不能注册 around_handle 拦截器")
+        if not callable(interceptor):
+            raise ValidationError("around_handle interceptor 必须可调用")
+        self._around_handle.append(interceptor)
+
+    def _effective_around_handle(self) -> tuple[AroundHandleInterceptor, ...]:
+        middleware = getattr(self._broker, "middleware", None)
+        broker_interceptors = getattr(middleware, "around_handle_interceptors", ())
+        return (*broker_interceptors, *self._around_handle)
 
     async def start(self) -> None:
         """启动固定数量的领取循环。重复调用是幂等的。"""
@@ -339,52 +373,80 @@ class TaskWorker:
         with contextlib.suppress(asyncio.CancelledError):
             await heartbeat
 
+    async def _cancel_handler_task(self, task: asyncio.Task[None] | None) -> None:
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+
     async def _handle(self, delivery: TaskDelivery) -> None:
         heartbeat = asyncio.create_task(self._heartbeat(delivery))
         handler_task: asyncio.Task[None] | None = None
         try:
             started_at = time.perf_counter()
+            interceptors = self._effective_around_handle()
             message = delivery.message
+            decode_error: PayloadDecodingError | None = None
             if self._payload_type is not None:
-                message = replace(
-                    message,
-                    payload=decode_payload(
-                        message.payload,
-                        self._payload_type,
-                        schema_name=message.payload_schema_name,
-                        schema_version=message.payload_schema_version,
-                    ),
-                )
-            handler_task = asyncio.create_task(self._invoke_handler(message))
-            if self._handler_timeout is None:
-                await handler_task
-            else:
-                done, _ = await asyncio.wait(
-                    {handler_task}, timeout=self._handler_timeout
-                )
-                if handler_task not in done:
-                    handler_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                try:
+                    message = replace(
+                        message,
+                        payload=decode_payload(
+                            message.payload,
+                            self._payload_type,
+                            schema_name=message.payload_schema_name,
+                            schema_version=message.payload_schema_version,
+                        ),
+                    )
+                except PayloadDecodingError as exc:
+                    decode_error = exc
+
+            async def _invoke_inner() -> None:
+                nonlocal handler_task
+                if decode_error is not None:
+                    raise decode_error
+                handler_task = asyncio.create_task(self._invoke_handler(message))
+                try:
+                    if self._handler_timeout is None:
                         await handler_task
-                    await self._stop_heartbeat(heartbeat)
-                    timeout_exc = HandlerTimeoutError(
-                        f"handler exceeded timeout of {self._handler_timeout:g}s"
+                        return
+                    done, _ = await asyncio.wait(
+                        {handler_task}, timeout=self._handler_timeout
                     )
-                    self._log_failure(
-                        logging.WARNING,
-                        "taskqx handler timed out",
-                        delivery,
-                        timeout_exc,
-                        action="timeout",
-                        outcome="timed_out",
-                    )
-                    raise timeout_exc
-                await handler_task
-        except asyncio.CancelledError:
-            if handler_task is not None and not handler_task.done():
-                handler_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    if handler_task not in done:
+                        await self._cancel_handler_task(handler_task)
+                        await self._stop_heartbeat(heartbeat)
+                        timeout_exc = HandlerTimeoutError(
+                            f"handler exceeded timeout of {self._handler_timeout:g}s"
+                        )
+                        self._log_failure(
+                            logging.WARNING,
+                            "taskqx handler timed out",
+                            delivery,
+                            timeout_exc,
+                            action="timeout",
+                            outcome="timed_out",
+                        )
+                        raise timeout_exc
                     await handler_task
+                except asyncio.CancelledError:
+                    await self._cancel_handler_task(handler_task)
+                    raise
+
+            if not interceptors:
+                await _invoke_inner()
+            else:
+                context = HandleContext(
+                    message=message,
+                    delivery_id=delivery.delivery_id,
+                    consumer_id=delivery.consumer_id,
+                    attempt=delivery.attempt,
+                    claimed_at=delivery.claimed_at,
+                    lease_until=delivery.lease_until,
+                )
+                await run_around_handle(interceptors, context, _invoke_inner)
+        except asyncio.CancelledError:
+            await self._cancel_handler_task(handler_task)
             # 不在取消路径中伪造 ACK/Retry；后端会在 lease 到期后恢复消息。
             raise
         except HandlerTimeoutError as exc:
