@@ -1411,3 +1411,49 @@ async def test_redis_expired_and_dead_letter_cleanup_and_background_sweep(
         fast_broker._queue_key("jobs", "cleanup:acked")
     ) == 0
     await fast_broker._maintenance.close()
+
+
+@pytest.mark.asyncio
+async def test_redis_cancelled_and_cleanup_cancelled_consistency_repair(
+    broker: RedisBroker,
+) -> None:
+    ttl_broker = RedisBroker(
+        broker._redis,
+        namespace=broker._namespace,
+        auto_cleanup=AutoCleanupConfig(cancelled_ttl=timedelta(seconds=60)),
+    )
+    cancelled = await ttl_broker.submit(queue="jobs", payload={"kind": "cancelled"})
+    assert (await ttl_broker.cancel_message(cancelled.message_id, reason="stop")).cancelled
+    assert (await ttl_broker.check_consistency("jobs")).consistent
+
+    # 1. Missing cleanup:cancelled index
+    cleanup_zset = ttl_broker._queue_key("jobs", "cleanup:cancelled")
+    await ttl_broker._redis.zrem(cleanup_zset, cancelled.message_id)
+    report_missing = await ttl_broker.check_consistency("jobs")
+    assert ("missing_cleanup_cancelled_index", cancelled.message_id) in {
+        (issue.name, issue.message_id) for issue in report_missing.issues
+    }
+    dry = await ttl_broker.repair_consistency("jobs")
+    assert dry.dry_run and await ttl_broker._redis.zscore(cleanup_zset, cancelled.message_id) is None
+    await ttl_broker.repair_consistency("jobs", dry_run=False)
+    assert (await ttl_broker.check_consistency("jobs")).consistent
+
+    # 2. Orphan stream entry, stale active fields, and orphan cleanup:cancelled index
+    ready = await ttl_broker.submit(queue="jobs", payload={"kind": "ready"})
+    await ttl_broker._redis.zadd(cleanup_zset, {ready.message_id: 1.0})
+    await ttl_broker._redis.xadd(
+        ttl_broker._queue_key("jobs", "stream"),
+        {"message_id": cancelled.message_id, "envelope": "unused"},
+    )
+    await ttl_broker._redis.hset(
+        ttl_broker._message_key("jobs", cancelled.message_id),
+        mapping={"available_at": "123.0", "lease_until": "456.0", "delivery_id": "d-1"},
+    )
+    corrupted = await ttl_broker.check_consistency("jobs")
+    issue_pairs = {(issue.name, issue.message_id) for issue in corrupted.issues}
+    assert ("orphan_cleanup_cancelled_index", ready.message_id) in issue_pairs
+    assert ("orphan_stream_entry", cancelled.message_id) in issue_pairs
+    assert ("cancelled_with_active_state", cancelled.message_id) in issue_pairs
+
+    await ttl_broker.repair_consistency("jobs", dry_run=False)
+    assert (await ttl_broker.check_consistency("jobs")).consistent

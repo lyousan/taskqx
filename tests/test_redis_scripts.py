@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from taskqx.broker.redis_calls import (
     RedisScriptCall,
     batch_submit_call,
+    cancel_message_call,
     claim_call,
     cleanup_acked_call,
     cleanup_terminal_call,
@@ -20,6 +21,7 @@ from taskqx.broker.redis_calls import (
 )
 from taskqx.broker.redis_scripts import (
     BATCH_SUBMIT,
+    CANCEL_MESSAGE,
     CLAIM,
     CLEANUP_ACKED,
     CLEANUP_TERMINAL,
@@ -344,3 +346,40 @@ def test_delivery_and_maintenance_scripts_keep_transition_contracts() -> None:
     assert "UNLINK" in CLEANUP_TERMINAL and "HDEL" in CLEANUP_TERMINAL
     assert "LREM" in CLEANUP_TERMINAL and "ZREM" in CLEANUP_TERMINAL
     assert "cleanup_at" in CLEANUP_TERMINAL and "status ~= expected" in CLEANUP_TERMINAL
+
+
+def test_cancel_message_call_layout_and_script_contract() -> None:
+    backend = _Keyspace()
+    cancel = cancel_message_call(
+        backend,
+        queue="jobs",
+        message_id="m1",
+        now=100,
+        reason="abort",
+        cancelled_cleanup_ttl=30.0,
+    )
+    assert cancel.script == CANCEL_MESSAGE
+    assert cancel.keys == (
+        "ns:queue:jobs:message:m1",
+        "ns:queue:jobs:stream",
+        "ns:queue:jobs:ready",
+        "ns:queue:jobs:delayed",
+        "ns:queue:jobs:expiry",
+        "ns:queue:jobs:cleanup:cancelled",
+    )
+    assert cancel.args == ("m1", "taskqx", "100", "abort", "30.0")
+    assert all(key.startswith("ns:queue:jobs:") for key in cancel.keys)
+    assert "status ~= 'ready' and status ~= 'delayed'" in CANCEL_MESSAGE
+    assert "XACK" in CANCEL_MESSAGE and "XDEL" in CANCEL_MESSAGE
+    assert "cleanup_at" in CANCEL_MESSAGE
+
+    cancelled_cleanup = cleanup_terminal_call(
+        backend,
+        queue="jobs",
+        status=MessageStatus.CANCELLED,
+        message_ids=("m1",),
+        now=130,
+    )
+    assert cancelled_cleanup.keys[0] == "ns:queue:jobs:cleanup:cancelled"
+    assert cancelled_cleanup.keys[2] == ""
+    assert cancelled_cleanup.args == ("130", "cancelled", "m1")

@@ -48,6 +48,7 @@ from ..submission.redis import (
 )
 from ..types import (
     BatchSubmitItemResult,
+    CancelResult,
     ConsumerOptions,
     FinishOutcome,
     MessageState,
@@ -875,6 +876,12 @@ class RedisBroker:
         """按配置的保留策略批量清理已到期的终态消息。"""
         return await self._maintenance.cleanup(queue, limit=limit)
 
+    async def cancel_message(
+        self, message_id: str, *, reason: str | None = None
+    ) -> CancelResult:
+        """原子撤销处于 READY 或 DELAYED 状态的消息，绝不干扰在途或终态消息。"""
+        return await self._state_machine.cancel_message(message_id, reason=reason)
+
     async def inspect(self, queue: str) -> QueueStats:
         """读取队列实时计数与累计计数。"""
         await self.maintain(queue)
@@ -1330,7 +1337,15 @@ class RedisBroker:
         await self._redis.ping()
         keys = {
             kind: self._queue_key(queue, kind)
-            for kind in ("ready", "leases", "delayed", "dlq", "eq", "stream")
+            for kind in (
+                "ready",
+                "leases",
+                "delayed",
+                "dlq",
+                "eq",
+                "stream",
+                "cleanup:cancelled",
+            )
         }
         ready_ids = {
             _as_text(value) for value in await self._redis.zrange(keys["ready"], 0, -1)
@@ -1341,6 +1356,10 @@ class RedisBroker:
         delayed_ids = {
             _as_text(value)
             for value in await self._redis.zrange(keys["delayed"], 0, -1)
+        }
+        cleanup_cancelled_ids = {
+            _as_text(value)
+            for value in await self._redis.zrange(keys["cleanup:cancelled"], 0, -1)
         }
         dlq_ids = [
             _as_text(value) for value in await self._redis.lrange(keys["dlq"], 0, -1)
@@ -1373,6 +1392,7 @@ class RedisBroker:
             ready_ids
             | lease_ids
             | delayed_ids
+            | cleanup_cancelled_ids
             | set(dlq_ids)
             | set(eq_ids)
             | stream_ids
@@ -1430,6 +1450,41 @@ class RedisBroker:
                 issues.append(ConsistencyIssue("orphan_dlq_entry", message_id))
             if status != "expired" and message_id in eq_ids:
                 issues.append(ConsistencyIssue("orphan_eq_entry", message_id))
+            if status not in {"ready", "leased"} and message_id in stream_ids:
+                issues.append(ConsistencyIssue("orphan_stream_entry", message_id))
+            raw_cleanup_at = fields.get("cleanup_at", fields.get(b"cleanup_at"))
+            has_cleanup_at = raw_cleanup_at is not None and _as_text(raw_cleanup_at) != ""
+            if status == "cancelled":
+                if has_cleanup_at and message_id not in cleanup_cancelled_ids:
+                    issues.append(
+                        ConsistencyIssue("missing_cleanup_cancelled_index", message_id)
+                    )
+                available_raw = fields.get("available_at", fields.get(b"available_at"))
+                available_val = (
+                    _as_text(available_raw) if available_raw is not None else ""
+                )
+                has_active_field = bool(entry_id) or (
+                    available_val not in ("", "0", "0.0")
+                ) or any(
+                    fields.get(fname, fields.get(fname.encode())) not in (None, "", b"")
+                    for fname in (
+                        "consumer_id",
+                        "delivery_id",
+                        "lease_token",
+                        "claimed_at",
+                        "lease_until",
+                    )
+                )
+                if has_active_field:
+                    issues.append(
+                        ConsistencyIssue("cancelled_with_active_state", message_id)
+                    )
+            if (
+                status != "cancelled" or not has_cleanup_at
+            ) and message_id in cleanup_cancelled_ids:
+                issues.append(
+                    ConsistencyIssue("orphan_cleanup_cancelled_index", message_id)
+                )
         for name, audit_ids in (
             ("duplicate_dlq_entry", dlq_ids),
             ("duplicate_eq_entry", eq_ids),
@@ -1496,6 +1551,10 @@ class RedisBroker:
             "orphan_delayed_index",
             "orphan_dlq_entry",
             "orphan_eq_entry",
+            "orphan_stream_entry",
+            "missing_cleanup_cancelled_index",
+            "orphan_cleanup_cancelled_index",
+            "cancelled_with_active_state",
             "duplicate_dlq_entry",
             "duplicate_eq_entry",
             "stale_pel",
@@ -1532,28 +1591,9 @@ class RedisBroker:
                 if _as_text(fields.get("status", fields.get(b"status"))) != "ready":
                     continue
                 if issue.name == "stale_entry_id":
-                    entries = await self._redis.xrange(
-                        self._queue_key(queue, "stream"), "-", "+"
+                    await self._remove_stream_entries_for_message(
+                        queue, issue.message_id
                     )
-                    stale_ids = [
-                        entry_id
-                        for entry_id, entry_fields in entries
-                        if _as_text(
-                            entry_fields.get(
-                                "message_id", entry_fields.get(b"message_id")
-                            )
-                        )
-                        == issue.message_id
-                    ]
-                    if stale_ids:
-                        await self._redis.xack(
-                            self._queue_key(queue, "stream"),
-                            self._group_name(),
-                            *stale_ids,
-                        )
-                        await self._redis.xdel(
-                            self._queue_key(queue, "stream"), *stale_ids
-                        )
                 entry_id = await self._redis.xadd(
                     self._queue_key(queue, "stream"),
                     {"message_id": issue.message_id, "envelope": fields["envelope"]},
@@ -1613,7 +1653,60 @@ class RedisBroker:
                     await self._redis.lpush(
                         self._queue_key(queue, "eq"), issue.message_id
                     )
+            elif issue.name == "missing_cleanup_cancelled_index":
+                fields = await self._redis.hgetall(message_key)
+                raw_cleanup_at = fields.get("cleanup_at", fields.get(b"cleanup_at"))
+                if raw_cleanup_at is not None and _as_text(raw_cleanup_at) != "":
+                    await self._redis.zadd(
+                        self._queue_key(queue, "cleanup:cancelled"),
+                        {issue.message_id: float(_as_text(raw_cleanup_at))},
+                    )
+            elif issue.name == "orphan_cleanup_cancelled_index":
+                await self._redis.zrem(
+                    self._queue_key(queue, "cleanup:cancelled"), issue.message_id
+                )
+            elif issue.name == "orphan_stream_entry":
+                await self._remove_stream_entries_for_message(queue, issue.message_id)
+                fields = await self._redis.hgetall(message_key)
+                if fields and _as_text(fields.get("status", fields.get(b"status"))) not in {
+                    "ready",
+                    "leased",
+                }:
+                    await self._redis.hset(message_key, mapping={"entry_id": ""})
+            elif issue.name == "cancelled_with_active_state":
+                fields = await self._redis.hgetall(message_key)
+                if _as_text(fields.get("status", fields.get(b"status"))) == "cancelled":
+                    await self._redis.hdel(
+                        message_key,
+                        "consumer_id",
+                        "delivery_id",
+                        "lease_token",
+                        "claimed_at",
+                        "lease_until",
+                    )
+                    await self._redis.hset(
+                        message_key, mapping={"entry_id": "", "available_at": ""}
+                    )
         return RepairReport(queue, "redis", self._namespace, False, repairable)
+
+    async def _remove_stream_entries_for_message(
+        self, queue: str, message_id: str
+    ) -> None:
+        """Ack and delete every Stream entry referencing ``message_id``."""
+
+        stream = self._queue_key(queue, "stream")
+        entries = await self._redis.xrange(stream, "-", "+")
+        stale_ids = [
+            entry_id
+            for entry_id, entry_fields in entries
+            if _as_text(
+                entry_fields.get("message_id", entry_fields.get(b"message_id"))
+            )
+            == message_id
+        ]
+        if stale_ids:
+            await self._redis.xack(stream, self._group_name(), *stale_ids)
+            await self._redis.xdel(stream, *stale_ids)
 
     async def migrate_keyspace(
         self, *, dry_run: bool = True

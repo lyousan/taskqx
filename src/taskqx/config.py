@@ -33,6 +33,7 @@ class AutoCleanupConfig:
     acked_ttl: timedelta | None = timedelta(hours=1)
     expired_ttl: timedelta | None = None
     dead_lettered_ttl: timedelta | None = None
+    cancelled_ttl: timedelta | None = None
     batch_size: int = 100
     interval: timedelta = timedelta(seconds=5)
 
@@ -47,6 +48,9 @@ class AutoCleanupConfig:
         )
         _validate_optional_non_negative_ttl(
             self.dead_lettered_ttl, "AutoCleanupConfig.dead_lettered_ttl"
+        )
+        _validate_optional_non_negative_ttl(
+            self.cancelled_ttl, "AutoCleanupConfig.cancelled_ttl"
         )
         if (
             isinstance(self.batch_size, bool)
@@ -72,6 +76,8 @@ class AutoCleanupConfig:
             return self.expired_ttl
         if status is _MessageStatus.DEAD_LETTERED:
             return self.dead_lettered_ttl
+        if status is _MessageStatus.CANCELLED:
+            return self.cancelled_ttl
         return None
 
     @property
@@ -85,6 +91,7 @@ class AutoCleanupConfig:
                 _MessageStatus.ACKED,
                 _MessageStatus.EXPIRED,
                 _MessageStatus.DEAD_LETTERED,
+                _MessageStatus.CANCELLED,
             )
             if self.ttl_for(status) is not None
         )

@@ -82,6 +82,44 @@ class RedisObservability:
     ) -> None:
         """Best-effort sink isolation after a successful maintenance script."""
 
+        await self._emit_from_hash(
+            queue,
+            message_id,
+            name,
+            status,
+            reason=reason,
+            error_type=error_type,
+            metric_name=metric_name,
+            include_delivery=True,
+        )
+
+    async def cancelled(
+        self, queue: str, message_id: str, *, reason: str | None = None
+    ) -> None:
+        """Emit cancelled metric and event after the Lua transition commits."""
+
+        await metric(self._broker.metrics, "cancelled_total", queue=queue)
+        await self._emit_from_hash(
+            queue,
+            message_id,
+            "cancelled",
+            MessageStatus.CANCELLED.value,
+            reason=reason,
+            include_delivery=False,
+        )
+
+    async def _emit_from_hash(
+        self,
+        queue: str,
+        message_id: str,
+        name: str,
+        status: str,
+        *,
+        reason: str | None = None,
+        error_type: str | None = None,
+        metric_name: str | None = None,
+        include_delivery: bool = True,
+    ) -> None:
         broker = self._broker
         try:
             fields = await broker._redis.hgetall(broker._message_key(queue, message_id))
@@ -99,12 +137,16 @@ class RedisObservability:
                 name,
                 message,
                 status=status,
-                delivery_id=fields.get("last_delivery_id")
-                or fields.get("delivery_id")
-                or None,
-                consumer_id=fields.get("last_consumer_id")
-                or fields.get("consumer_id")
-                or None,
+                delivery_id=(
+                    fields.get("last_delivery_id") or fields.get("delivery_id") or None
+                )
+                if include_delivery
+                else None,
+                consumer_id=(
+                    fields.get("last_consumer_id") or fields.get("consumer_id") or None
+                )
+                if include_delivery
+                else None,
                 attempt=int(fields.get("attempt", 0)),
                 reason=reason,
                 error_type=error_type,
@@ -115,6 +157,6 @@ class RedisObservability:
             )
         except Exception:
             logger.exception(
-                "taskqx failed to publish committed maintenance event",
+                "taskqx failed to publish committed lifecycle event",
                 extra={"event": name},
             )

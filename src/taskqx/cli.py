@@ -11,7 +11,7 @@ from datetime import datetime
 from typing import Any
 
 from .broker import RedisBroker, SQLiteBroker
-from .errors import ValidationError
+from .errors import SerializerUnavailableError, ValidationError
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -37,6 +37,10 @@ def main(argv: list[str] | None = None) -> int:
         dest="message_command", required=True
     )
     message.add_parser("inspect").add_argument("message_id")
+    cancel = message.add_parser("cancel")
+    cancel.add_argument("message_id")
+    cancel.add_argument("--reason", default=None)
+    cancel.add_argument("--yes", action="store_true")
     dlq = commands.add_parser("dlq").add_subparsers(dest="dlq_command", required=True)
     replay = dlq.add_parser("replay")
     replay.add_argument("queue")
@@ -141,10 +145,29 @@ async def _run(args: argparse.Namespace) -> int:
                 args,
             )
         if args.command == "message":
-            value = await broker.inspect_message(args.message_id)
-            if value is None:
-                raise ValidationError("未找到指定消息")
-            return _print({**context, "message": value}, args)
+            if args.message_command == "inspect":
+                value = await broker.inspect_message(args.message_id)
+                if value is None:
+                    raise ValidationError("未找到指定消息")
+                return _print({**context, "message": value}, args)
+            if not args.yes:
+                raise ValidationError("取消消息会改变消息状态；请显式传入 --yes")
+            result = await broker.cancel_message(args.message_id, reason=args.reason)
+            message_snapshot: Any = None
+            try:
+                message_snapshot = await broker.inspect_message(args.message_id)
+            except SerializerUnavailableError:
+                message_snapshot = None
+            output: dict[str, Any] = {
+                **context,
+                "message_id": result.message_id,
+                "cancelled": result.cancelled,
+                "status": result.status.value if result.status is not None else None,
+                "reason": result.reason,
+            }
+            if message_snapshot is not None:
+                output["message"] = message_snapshot
+            return _print(output, args)
         if not args.yes:
             raise ValidationError("DLQ replay 会改变队列状态；请显式传入 --yes")
         await broker.admin.replay_dead_letter(

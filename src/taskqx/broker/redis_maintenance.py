@@ -146,6 +146,7 @@ class RedisMaintenance:
             MessageStatus.ACKED,
             MessageStatus.EXPIRED,
             MessageStatus.DEAD_LETTERED,
+            MessageStatus.CANCELLED,
         ):
             if status not in config.statuses:
                 continue

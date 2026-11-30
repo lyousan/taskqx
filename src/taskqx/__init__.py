@@ -41,6 +41,7 @@ from .scheduler import BackendScheduler
 from .serialization import JsonSerializer, Serializer, SerializerRegistry
 from .types import (
     BatchSubmitItemResult,
+    CancelResult,
     ConsumerOptions,
     DeadLetter,
     ExpiredMessage,
@@ -64,6 +65,7 @@ __all__ = [
     "BatchSubmitItemResult",
     "BrokerClosedError",
     "BrokerEvent",
+    "CancelResult",
     "ConsistencyIssue",
     "ConsistencyReport",
     "ConsumerOptions",
