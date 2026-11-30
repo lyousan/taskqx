@@ -139,6 +139,8 @@ class QueueConfig:
     ack_tombstone_ttl: timedelta | None = None
     auto_cleanup: AutoCleanupConfig | None = None
     handler_timeout: timedelta | float | None = None
+    inline_maintenance: bool | None = None
+    inline_maintenance_interval: timedelta | float | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -175,4 +177,13 @@ class QueueConfig:
             raise ValidationError("QueueConfig.auto_cleanup 必须是 AutoCleanupConfig 或 None")
         normalize_duration_seconds(
             self.handler_timeout, "QueueConfig.handler_timeout", allow_zero=False
+        )
+        if self.inline_maintenance is not None and not isinstance(
+            self.inline_maintenance, bool
+        ):
+            raise ValidationError("QueueConfig.inline_maintenance 必须为 bool 或 None")
+        normalize_duration_seconds(
+            self.inline_maintenance_interval,
+            "QueueConfig.inline_maintenance_interval",
+            allow_zero=True,
         )

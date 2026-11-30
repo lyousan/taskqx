@@ -7,7 +7,8 @@ import base64
 import hashlib
 import json
 import logging
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal, overload
@@ -15,7 +16,7 @@ from typing import Any, Literal, overload
 from typing_extensions import Self
 
 from ..capabilities import BackendCapabilities, SubmissionCapabilities
-from ..config import AutoCleanupConfig, QueueConfig
+from ..config import AutoCleanupConfig, QueueConfig, normalize_duration_seconds
 from ..consistency import (
     ConsistencyIssue,
     ConsistencyReport,
@@ -79,7 +80,8 @@ from ._time import datetime_from_timestamp as _datetime
 from ._time import new_id as _new_id
 from ._time import timestamp as _timestamp
 from .redis_admin import RedisAdmin
-from .redis_components import RedisConsumer, RedisDelivery
+from .redis_calls import is_nogroup_error
+from .redis_components import RedisConsumer, RedisDelivery, _RedisQueueReader
 from .redis_maintenance import RedisMaintenance
 from .redis_migration import migrate_redis_keyspace
 from .redis_observability import RedisObservability
@@ -110,6 +112,8 @@ _CLOCK_SKEW_WARNING_SECONDS = 5.0
 _REDIS_SCHEMA_VERSION = "1"
 _REDIS_KEYSPACE_VERSION = "2"
 _REDIS_CLUSTER_KEYSPACE_VERSION = "3"
+_DEFAULT_INLINE_MAINTENANCE_INTERVAL = timedelta(milliseconds=50)
+_DEFAULT_BLOCKING_READ_TIMEOUT = timedelta(seconds=5)
 
 
 class RedisBroker:
@@ -158,6 +162,9 @@ class RedisBroker:
         cluster_mode: bool = False,
         scheduler_stale_after: float | timedelta = DEFAULT_SCHEDULER_STALE_AFTER,
         scheduler_error_after: float | timedelta | None = None,
+        inline_maintenance: bool = True,
+        inline_maintenance_interval: float | timedelta = _DEFAULT_INLINE_MAINTENANCE_INTERVAL,
+        blocking_read_timeout: float | timedelta = _DEFAULT_BLOCKING_READ_TIMEOUT,
     ) -> None:
         if (
             isinstance(default_max_attempts, bool)
@@ -192,6 +199,23 @@ class RedisBroker:
             raise ValidationError("auto_cleanup 必须是 AutoCleanupConfig 或 None")
         if not isinstance(cluster_mode, bool):
             raise ValidationError("cluster_mode 必须为 bool")
+        if not isinstance(inline_maintenance, bool):
+            raise ValidationError("inline_maintenance 必须为 bool")
+        inline_interval_seconds = normalize_duration_seconds(
+            inline_maintenance_interval,
+            "inline_maintenance_interval",
+            allow_zero=True,
+        )
+        assert inline_interval_seconds is not None
+        blocking_read_seconds = normalize_duration_seconds(
+            blocking_read_timeout,
+            "blocking_read_timeout",
+            allow_zero=False,
+        )
+        assert blocking_read_seconds is not None
+        self._default_inline_maintenance = inline_maintenance
+        self._default_inline_maintenance_interval = inline_interval_seconds
+        self._blocking_read_timeout_seconds = blocking_read_seconds
         (
             self._scheduler_stale_after,
             self._scheduler_error_after,
@@ -263,6 +287,9 @@ class RedisBroker:
         self._submission_service = SubmissionService(self, self._prepare_submission)
         self._clock_skew_checked = False
         self._sentinel: Any | None = None
+        self._ensured_groups: set[tuple[str, str]] = set()
+        self._queue_readers: set[_RedisQueueReader] = set()
+        self._active_worker_coordinator: _RedisQueueReader | None = None
         self._observability = RedisObservability(self)
         self._state_machine = RedisStateMachine(self)
         self._maintenance = RedisMaintenance(self)
@@ -432,9 +459,17 @@ class RedisBroker:
 
         return "taskqx"
 
+    def _invalidate_group(self, queue: str) -> None:
+        """清除指定 queue 在当前 namespace 下的已确认建组缓存。"""
+
+        self._ensured_groups.discard((self._namespace, queue))
+
     async def _ensure_group(self, queue: str) -> None:
         """幂等创建队列对应的 Redis Stream Consumer Group 并登记 queue。"""
 
+        cache_key = (self._namespace, queue)
+        if cache_key in self._ensured_groups:
+            return
         try:
             await self._redis.xgroup_create(
                 self._queue_key(queue, "stream"),
@@ -446,6 +481,50 @@ class RedisBroker:
             if "BUSYGROUP" not in str(exc):
                 raise
         await self._register_queue(queue)
+        self._ensured_groups.add(cache_key)
+
+    async def _execute_queue_script(self, queue: str, call: Any) -> Any:
+        """Execute one queue-scoped script call, self-healing cached group on NOGROUP."""
+
+        for attempt in range(2):
+            try:
+                return await call.execute(self._redis)
+            except Exception as exc:
+                if attempt == 0 and is_nogroup_error(exc):
+                    self._invalidate_group(queue)
+                    await self._ensure_group(queue)
+                    continue
+                raise
+
+    async def _xreadgroup_with_group(
+        self,
+        queue: str,
+        consumer_id: str,
+        *,
+        count: int,
+        block: int | None = None,
+    ) -> Any:
+        """Read from stream via cached Consumer Group, rebuilding automatically on NOGROUP."""
+
+        stream = self._queue_key(queue, "stream")
+        group = self._group_name()
+        kwargs: dict[str, Any] = {"count": count}
+        if block is not None:
+            kwargs["block"] = block
+        for attempt in range(2):
+            await self._ensure_group(queue)
+            try:
+                return await self._redis.xreadgroup(
+                    group,
+                    consumer_id,
+                    {stream: ">"},
+                    **kwargs,
+                )
+            except Exception as exc:
+                if attempt == 0 and is_nogroup_error(exc):
+                    self._invalidate_group(queue)
+                    continue
+                raise
 
     async def _register_queue(self, queue: str) -> None:
         await self._redis.sadd(self._queue_catalog_key(), queue)
@@ -494,6 +573,24 @@ class RedisBroker:
     def _cleanup_ttl_seconds(self, queue: str, status: MessageStatus) -> float:
         ttl = self._auto_cleanup(queue).ttl_for(status)
         return -1.0 if ttl is None else ttl.total_seconds()
+
+    def _inline_maintenance_enabled(self, queue: str) -> bool:
+        config = self._queue_config(queue)
+        if config.inline_maintenance is not None:
+            return config.inline_maintenance
+        return self._default_inline_maintenance
+
+    def _inline_maintenance_interval(self, queue: str) -> float:
+        config = self._queue_config(queue)
+        if config.inline_maintenance_interval is not None:
+            seconds = normalize_duration_seconds(
+                config.inline_maintenance_interval,
+                "QueueConfig.inline_maintenance_interval",
+                allow_zero=True,
+            )
+            assert seconds is not None
+            return seconds
+        return self._default_inline_maintenance_interval
 
     def _validate_submission_store(self, store: Any) -> None:
         if self._cluster_mode:
@@ -588,6 +685,8 @@ class RedisBroker:
         """关闭底层异步 Redis client。"""
         if not self._closed:
             self._closed = True
+            for reader in list(self._queue_readers):
+                await reader.close(error=BrokerClosedError("broker 已关闭"))
             await self._maintenance.close()
             await self._redis.aclose()
             if self._sentinel is not None:
@@ -963,6 +1062,28 @@ class RedisBroker:
         self._encode(replayed)
         return replayed
 
+    def _register_queue_reader(self, reader: _RedisQueueReader) -> None:
+        self._queue_readers.add(reader)
+
+    def _unregister_queue_reader(self, reader: _RedisQueueReader) -> None:
+        self._queue_readers.discard(reader)
+
+    @contextmanager
+    def _worker_reader_scope(
+        self, queue: str, options: ConsumerOptions
+    ) -> Iterator[_RedisQueueReader]:
+        self._ensure_open()
+        self._validate_queue(queue)
+        coordinator = _RedisQueueReader(
+            self, queue, poll_interval=options.poll_interval
+        )
+        previous = self._active_worker_coordinator
+        self._active_worker_coordinator = coordinator
+        try:
+            yield coordinator
+        finally:
+            self._active_worker_coordinator = previous
+
     def consumer(
         self,
         queue: str,
@@ -982,7 +1103,22 @@ class RedisBroker:
             or chosen.concurrency < 1
         ):
             raise ValidationError("消费者参数必须有效")
-        return RedisConsumer(self, queue, consumer_id or self._id_factory(), chosen)
+        coordinator = (
+            self._active_worker_coordinator
+            if self._active_worker_coordinator is not None
+            and self._active_worker_coordinator.queue == queue
+            else None
+        )
+        consumer = RedisConsumer(
+            self,
+            queue,
+            consumer_id or self._id_factory(),
+            chosen,
+            coordinator=coordinator,
+        )
+        if coordinator is not None:
+            coordinator.attach(consumer)
+        return consumer
 
     def scheduler(
         self,
@@ -1102,6 +1238,18 @@ class RedisBroker:
         self, queue: str, consumer_id: str, lease_seconds: float
     ) -> RedisDelivery | None:
         return await self._state_machine.claim(queue, consumer_id, lease_seconds)
+
+    async def _claim_entry(
+        self,
+        queue: str,
+        consumer_id: str,
+        lease_seconds: float,
+        entry_id: str,
+        fields: Mapping[Any, Any],
+    ) -> RedisDelivery | None:
+        return await self._state_machine.claim_entry(
+            queue, consumer_id, lease_seconds, entry_id, fields
+        )
 
     async def _finish(
         self,

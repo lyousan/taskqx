@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from ..errors import LeaseLostError, ValidationError
 from ..observability import metric
@@ -15,6 +16,7 @@ from .redis_calls import (
     claim_call,
     extend_lease_call,
     finish_call,
+    is_nogroup_error,
     pel_recover_batch_call,
 )
 from .redis_components import RedisDelivery
@@ -38,38 +40,51 @@ class RedisStateMachine:
     ) -> RedisDelivery | None:
         broker = self._broker
         broker._ensure_open()
-        await broker._maintenance.run(queue, inline=True)
-        await broker._ensure_group(queue)
-        now = await broker._now()
-        received = await broker._redis.xreadgroup(
-            broker._group_name(),
-            consumer_id,
-            {broker._queue_key(queue, "stream"): ">"},
-            count=1,
-            block=1,
+        if broker._maintenance.should_run_inline_maintenance(queue):
+            await broker._maintenance.run(queue, inline=True)
+        received = await broker._xreadgroup_with_group(
+            queue, consumer_id, count=1, block=None
         )
         if not received:
             return None
         _, entries = received[0]
         entry_id, fields = entries[0]
-        message_id = fields["message_id"]
+        return await self.claim_entry(
+            queue, consumer_id, lease_seconds, _as_text(entry_id), fields
+        )
+
+    async def claim_entry(
+        self,
+        queue: str,
+        consumer_id: str,
+        lease_seconds: float,
+        entry_id: str,
+        fields: Mapping[Any, Any],
+    ) -> RedisDelivery | None:
+        broker = self._broker
+        broker._ensure_open()
+        message_id = _as_text(fields.get("message_id", fields.get(b"message_id")))
+        now = await broker._now()
         delivery_id, token = broker._id_factory(), broker._id_factory()
         lease_until = now + timedelta(seconds=lease_seconds)
         status = int(
-            await claim_call(
-                broker,
-                queue=queue,
-                message_id=message_id,
-                now=_timestamp(now),
-                consumer_id=consumer_id,
-                delivery_id=delivery_id,
-                token=token,
-                lease_until=_timestamp(lease_until),
-                entry_id=entry_id,
-                expired_cleanup_ttl=broker._cleanup_ttl_seconds(
-                    queue, MessageStatus.EXPIRED
+            await broker._execute_queue_script(
+                queue,
+                claim_call(
+                    broker,
+                    queue=queue,
+                    message_id=message_id,
+                    now=_timestamp(now),
+                    consumer_id=consumer_id,
+                    delivery_id=delivery_id,
+                    token=token,
+                    lease_until=_timestamp(lease_until),
+                    entry_id=entry_id,
+                    expired_cleanup_ttl=broker._cleanup_ttl_seconds(
+                        queue, MessageStatus.EXPIRED
+                    ),
                 ),
-            ).execute(broker._redis)
+            )
         )
         if status == -1:
             await broker._emit_maintenance_event(
@@ -83,13 +98,13 @@ class RedisStateMachine:
             return None
         if status <= 0:
             return None
-        fields = await broker._redis.hgetall(broker._message_key(queue, message_id))
+        msg_fields = await broker._redis.hgetall(broker._message_key(queue, message_id))
         delivery = RedisDelivery(
             broker,
             broker._decode(
-                fields["envelope"],
-                fields.get("serializer_name"),
-                fields.get("serializer_version"),
+                msg_fields["envelope"],
+                msg_fields.get("serializer_name"),
+                msg_fields.get("serializer_version"),
             ),
             delivery_id,
             token,
@@ -120,31 +135,34 @@ class RedisStateMachine:
         error_type = type(error).__name__ if error else ""
         acked_ttl = broker._auto_cleanup(queue).ttl_for(MessageStatus.ACKED)
         result = int(
-            await finish_call(
-                broker,
-                queue=queue,
-                message_id=message_id,
-                action=action,
-                delivery_id=delivery.delivery_id,
-                token=delivery._lease_token,
-                now=_timestamp(now),
-                reason=reason or "",
-                error_type=error_type,
-                retry_available_at=_timestamp(now + delay)
-                if delay and delay.total_seconds() > 0
-                else None,
-                max_attempts=max_attempts,
-                ack_tombstone_ttl=broker._ack_tombstone_ttl(queue).total_seconds(),
-                acked_cleanup_ttl=broker._cleanup_ttl_seconds(
-                    queue, MessageStatus.ACKED
+            await broker._execute_queue_script(
+                queue,
+                finish_call(
+                    broker,
+                    queue=queue,
+                    message_id=message_id,
+                    action=action,
+                    delivery_id=delivery.delivery_id,
+                    token=delivery._lease_token,
+                    now=_timestamp(now),
+                    reason=reason or "",
+                    error_type=error_type,
+                    retry_available_at=_timestamp(now + delay)
+                    if delay and delay.total_seconds() > 0
+                    else None,
+                    max_attempts=max_attempts,
+                    ack_tombstone_ttl=broker._ack_tombstone_ttl(queue).total_seconds(),
+                    acked_cleanup_ttl=broker._cleanup_ttl_seconds(
+                        queue, MessageStatus.ACKED
+                    ),
+                    expired_cleanup_ttl=broker._cleanup_ttl_seconds(
+                        queue, MessageStatus.EXPIRED
+                    ),
+                    dead_lettered_cleanup_ttl=broker._cleanup_ttl_seconds(
+                        queue, MessageStatus.DEAD_LETTERED
+                    ),
                 ),
-                expired_cleanup_ttl=broker._cleanup_ttl_seconds(
-                    queue, MessageStatus.EXPIRED
-                ),
-                dead_lettered_cleanup_ttl=broker._cleanup_ttl_seconds(
-                    queue, MessageStatus.DEAD_LETTERED
-                ),
-            ).execute(broker._redis)
+            )
         )
         if result == 0:
             await metric(broker.metrics, "lease_lost_total", queue=queue)
@@ -166,7 +184,8 @@ class RedisStateMachine:
             if broker._cluster_mode:
                 await broker._redis.hdel(broker._message_index_key(), message_id)
             await metric(broker.metrics, "cleaned_total", 1, queue=queue)
-        broker._maintenance.maybe_schedule_background_cleanup(queue)
+        if broker._inline_maintenance_enabled(queue):
+            broker._maintenance.maybe_schedule_background_cleanup(queue)
         return outcome
 
     async def extend(self, delivery: RedisDelivery, seconds: float | None) -> datetime:
@@ -182,17 +201,20 @@ class RedisStateMachine:
         if fields.get("expires_at") and float(fields["expires_at"]) > 0:
             until = min(until, _datetime(float(fields["expires_at"])) or until)
         result = int(
-            await extend_lease_call(
-                broker,
-                queue=delivery.message.queue,
-                message_id=delivery.message.id,
-                delivery_id=delivery.delivery_id,
-                token=delivery._lease_token,
-                lease_until=_timestamp(until),
-                expired_cleanup_ttl=broker._cleanup_ttl_seconds(
-                    delivery.message.queue, MessageStatus.EXPIRED
+            await broker._execute_queue_script(
+                delivery.message.queue,
+                extend_lease_call(
+                    broker,
+                    queue=delivery.message.queue,
+                    message_id=delivery.message.id,
+                    delivery_id=delivery.delivery_id,
+                    token=delivery._lease_token,
+                    lease_until=_timestamp(until),
+                    expired_cleanup_ttl=broker._cleanup_ttl_seconds(
+                        delivery.message.queue, MessageStatus.EXPIRED
+                    ),
                 ),
-            ).execute(broker._redis)
+            )
         )
         if result == -1:
             await broker._emit_maintenance_event(
@@ -214,19 +236,26 @@ class RedisStateMachine:
         broker = self._broker
         stream = broker._queue_key(queue, "stream")
         limit = broker._maintenance_batch_size if batch_size is None else batch_size
-        try:
-            _, entries, _ = await broker._redis.xautoclaim(
-                stream,
-                broker._group_name(),
-                "taskqx-reclaimer",
-                min_idle_time=broker._pending_recovery_ms,
-                start_id="0-0",
-                count=limit,
-            )
-        except Exception as exc:
-            if "NOGROUP" in str(exc):
-                return 0
-            raise
+        entries: list[Any] = []
+        for attempt in range(2):
+            try:
+                _, entries, _ = await broker._redis.xautoclaim(
+                    stream,
+                    broker._group_name(),
+                    "taskqx-reclaimer",
+                    min_idle_time=broker._pending_recovery_ms,
+                    start_id="0-0",
+                    count=limit,
+                )
+                break
+            except Exception as exc:
+                if attempt == 0 and is_nogroup_error(exc):
+                    broker._invalidate_group(queue)
+                    await broker._ensure_group(queue)
+                    continue
+                if is_nogroup_error(exc):
+                    return 0
+                raise
         if not entries:
             return 0
         entry_pairs = [
@@ -236,11 +265,14 @@ class RedisStateMachine:
             )
             for entry_id, fields in entries
         ]
-        results = await pel_recover_batch_call(
-            broker,
-            queue=queue,
-            entries=entry_pairs,
-        ).execute(broker._redis)
+        results = await broker._execute_queue_script(
+            queue,
+            pel_recover_batch_call(
+                broker,
+                queue=queue,
+                entries=entry_pairs,
+            ),
+        )
         restored = 0
         for (_, message_id), raw_moved in zip(entry_pairs, results, strict=True):
             moved = int(raw_moved)
@@ -272,16 +304,19 @@ class RedisStateMachine:
             return CancelResult(message_id, False, None)
         for attempt_idx in range(2):
             now = await broker._now()
-            result = await cancel_message_call(
-                broker,
-                queue=queue,
-                message_id=message_id,
-                now=_timestamp(now),
-                reason=reason or "",
-                cancelled_cleanup_ttl=broker._cleanup_ttl_seconds(
-                    queue, MessageStatus.CANCELLED
+            result = await broker._execute_queue_script(
+                queue,
+                cancel_message_call(
+                    broker,
+                    queue=queue,
+                    message_id=message_id,
+                    now=_timestamp(now),
+                    reason=reason or "",
+                    cancelled_cleanup_ttl=broker._cleanup_ttl_seconds(
+                        queue, MessageStatus.CANCELLED
+                    ),
                 ),
-            ).execute(broker._redis)
+            )
             flag = int(result[0])
             raw_status = (
                 result[1].decode() if isinstance(result[1], bytes) else str(result[1])
