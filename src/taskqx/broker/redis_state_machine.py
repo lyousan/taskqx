@@ -27,6 +27,7 @@ class RedisStateMachine:
         self, queue: str, consumer_id: str, lease_seconds: float
     ) -> RedisDelivery | None:
         broker = self._broker
+        broker._ensure_open()
         await broker._maintenance.run(queue, inline=True)
         await broker._ensure_group(queue)
         now = await broker._now()
@@ -137,7 +138,9 @@ class RedisStateMachine:
         )
         if result == 0:
             await metric(broker.metrics, "lease_lost_total", queue=queue)
-            raise LeaseLostError("租约已经失效，不能终结当前投递")
+            raise LeaseLostError(
+                "租约已经失效，不能终结当前投递", metric_recorded=True
+            )
         if result == 2:
             return FinishOutcome.IDEMPOTENT
         outcome = {

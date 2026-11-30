@@ -776,6 +776,7 @@ class RedisBroker:
         retry_policy: RetryPolicy | None = None,
         heartbeat_seconds: float | None = None,
         payload_type: type[Any] | None = None,
+        handler_timeout: float | timedelta | None = None,
     ) -> TaskWorker:
         """创建一个真正受 ``concurrency`` 限制的 Worker。"""
         selected = options or ConsumerOptions(
@@ -783,6 +784,8 @@ class RedisBroker:
         )
         if retry_policy is None and queue in self._queues:
             retry_policy = self._queue_config(queue).retry_policy
+        if handler_timeout is None and queue in self._queues:
+            handler_timeout = self._queue_config(queue).handler_timeout
         return TaskWorker(
             self,
             queue,
@@ -795,6 +798,7 @@ class RedisBroker:
             retry_policy=retry_policy,
             heartbeat_seconds=heartbeat_seconds,
             payload_type=payload_type,
+            handler_timeout=handler_timeout,
         )
 
     async def run(
@@ -808,6 +812,9 @@ class RedisBroker:
         retry_policy: RetryPolicy | None = None,
         heartbeat_seconds: float | None = None,
         payload_type: type[Any] | None = None,
+        handler_timeout: float | timedelta | None = None,
+        shutdown_timeout: float | timedelta | None = None,
+        handle_signals: bool = False,
     ) -> None:
         await self.worker(
             queue,
@@ -818,7 +825,8 @@ class RedisBroker:
             retry_policy=retry_policy,
             heartbeat_seconds=heartbeat_seconds,
             payload_type=payload_type,
-        ).run()
+            handler_timeout=handler_timeout,
+        ).run(shutdown_timeout=shutdown_timeout, handle_signals=handle_signals)
 
     async def _claim(
         self, queue: str, consumer_id: str, lease_seconds: float

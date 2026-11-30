@@ -188,6 +188,7 @@ class SQLiteStateMachine:
         await broker.start()
         now = broker._now()
         cleaned_immediately = False
+        lease_lost_message: str | None = None
         async with broker._lock:
             assert broker._connection is not None
             cursor = await broker._connection.cursor()
@@ -199,107 +200,125 @@ class SQLiteStateMachine:
                     )
                 ).fetchone()
                 if row is None:
-                    raise LeaseLostError("消息不存在")
-                if (
+                    lease_lost_message = "消息不存在"
+                elif (
                     row["last_delivery_id"] == delivery.delivery_id
                     and row["last_action"] == action
                     and row["status"] != MessageStatus.LEASED.value
                 ):
                     await cursor.execute("COMMIT")
                     return FinishOutcome.IDEMPOTENT
-                if (
+                elif (
                     row["status"] != MessageStatus.LEASED.value
                     or row["delivery_id"] != delivery.delivery_id
                     or row["lease_token"] != delivery._lease_token
                     or row["lease_until"] <= _timestamp(now)
                 ):
-                    raise LeaseLostError("租约已经失效，不能终结当前投递")
-                if row["expires_at"] is not None and row["expires_at"] <= _timestamp(
-                    now
-                ):
-                    await broker._expire(
-                        cursor, row["id"], now, MessageStatus.LEASED, row["attempt"]
-                    )
-                    outcome = FinishOutcome.EXPIRED
-                elif action == "ack":
-                    acked_ttl = broker._auto_cleanup(row["queue"]).ttl_for(
-                        MessageStatus.ACKED
-                    )
-                    if acked_ttl == timedelta(0):
-                        await cursor.execute(
-                            "DELETE FROM messages WHERE id=?", (row["id"],)
+                    lease_lost_message = "租约已经失效，不能终结当前投递"
+                if lease_lost_message is not None:
+                    await cursor.execute("ROLLBACK")
+                else:
+                    assert row is not None
+                    if row["expires_at"] is not None and row["expires_at"] <= _timestamp(
+                        now
+                    ):
+                        await broker._expire(
+                            cursor, row["id"], now, MessageStatus.LEASED, row["attempt"]
                         )
-                        cleaned_immediately = True
+                        outcome = FinishOutcome.EXPIRED
+                    elif action == "ack":
+                        acked_ttl = broker._auto_cleanup(row["queue"]).ttl_for(
+                            MessageStatus.ACKED
+                        )
+                        if acked_ttl == timedelta(0):
+                            await cursor.execute(
+                                "DELETE FROM messages WHERE id=?", (row["id"],)
+                            )
+                            cleaned_immediately = True
+                        else:
+                            tombstone_ttl = broker._ack_tombstone_ttl(row["queue"])
+                            cleanup_at = (
+                                _timestamp(now + acked_ttl)
+                                if acked_ttl is not None
+                                else None
+                            )
+                            retention_until = (
+                                _timestamp(now + tombstone_ttl)
+                                if acked_ttl is None or acked_ttl > tombstone_ttl
+                                else None
+                            )
+                            await cursor.execute(
+                                "UPDATE messages SET status=?, last_delivery_id=delivery_id, "
+                                "last_consumer_id=consumer_id, consumer_id=NULL, delivery_id=NULL, "
+                                "lease_token=NULL, claimed_at=NULL, lease_until=NULL, last_action=?, "
+                                "last_reason=NULL, acked_at=?, retention_until=?, cleanup_at=? WHERE id=?",
+                                (
+                                    MessageStatus.ACKED.value,
+                                    action,
+                                    _timestamp(now),
+                                    retention_until,
+                                    cleanup_at,
+                                    row["id"],
+                                ),
+                            )
+                        await broker._counter(cursor, row["queue"], "acked_total")
+                        outcome = FinishOutcome.ACKED
+                    elif action == "retry":
+                        if delay is not None and delay.total_seconds() < 0:
+                            raise ValidationError("delay 不能为负数")
+                        limit = (
+                            min(row["max_attempts"], max_attempts)
+                            if max_attempts is not None
+                            else row["max_attempts"]
+                        )
+                        if limit < 1:
+                            raise ValidationError("max_attempts 必须大于等于 1")
+                        if row["attempt"] >= limit:
+                            await broker._dead_letter(
+                                cursor,
+                                row,
+                                now,
+                                "retry_limit",
+                                reason,
+                                last_action="retry",
+                            )
+                            outcome = FinishOutcome.DEAD_LETTERED
+                        else:
+                            available_at = (
+                                now + delay
+                                if delay and delay.total_seconds() > 0
+                                else None
+                            )
+                            await cursor.execute(
+                                "UPDATE messages SET status=?, available_at=?, last_delivery_id=delivery_id, last_consumer_id=consumer_id, consumer_id=NULL, delivery_id=NULL, lease_token=NULL, claimed_at=NULL, lease_until=NULL, last_action=?, last_reason=? WHERE id=?",
+                                (
+                                    (
+                                        MessageStatus.DELAYED
+                                        if available_at
+                                        else MessageStatus.READY
+                                    ).value,
+                                    _timestamp(available_at) if available_at else None,
+                                    action,
+                                    reason,
+                                    row["id"],
+                                ),
+                            )
+                            await broker._counter(cursor, row["queue"], "retried_total")
+                            outcome = FinishOutcome.RETRIED
                     else:
-                        tombstone_ttl = broker._ack_tombstone_ttl(row["queue"])
-                        cleanup_at = (
-                            _timestamp(now + acked_ttl)
-                            if acked_ttl is not None
-                            else None
-                        )
-                        retention_until = (
-                            _timestamp(now + tombstone_ttl)
-                            if acked_ttl is None or acked_ttl > tombstone_ttl
-                            else None
-                        )
-                        await cursor.execute(
-                            "UPDATE messages SET status=?, last_delivery_id=delivery_id, "
-                            "last_consumer_id=consumer_id, consumer_id=NULL, delivery_id=NULL, "
-                            "lease_token=NULL, claimed_at=NULL, lease_until=NULL, last_action=?, "
-                            "last_reason=NULL, acked_at=?, retention_until=?, cleanup_at=? WHERE id=?",
-                            (
-                                MessageStatus.ACKED.value,
-                                action,
-                                _timestamp(now),
-                                retention_until,
-                                cleanup_at,
-                                row["id"],
-                            ),
-                        )
-                    await broker._counter(cursor, row["queue"], "acked_total")
-                    outcome = FinishOutcome.ACKED
-                elif action == "retry":
-                    if delay is not None and delay.total_seconds() < 0:
-                        raise ValidationError("delay 不能为负数")
-                    limit = (
-                        min(row["max_attempts"], max_attempts)
-                        if max_attempts is not None
-                        else row["max_attempts"]
-                    )
-                    if limit < 1:
-                        raise ValidationError("max_attempts 必须大于等于 1")
-                    if row["attempt"] >= limit:
                         await broker._dead_letter(
-                            cursor, row, now, "retry_limit", reason, last_action="retry"
+                            cursor, row, now, "reject", reason, error
                         )
                         outcome = FinishOutcome.DEAD_LETTERED
-                    else:
-                        available_at = (
-                            now + delay if delay and delay.total_seconds() > 0 else None
-                        )
-                        await cursor.execute(
-                            "UPDATE messages SET status=?, available_at=?, last_delivery_id=delivery_id, last_consumer_id=consumer_id, consumer_id=NULL, delivery_id=NULL, lease_token=NULL, claimed_at=NULL, lease_until=NULL, last_action=?, last_reason=? WHERE id=?",
-                            (
-                                (
-                                    MessageStatus.DELAYED
-                                    if available_at
-                                    else MessageStatus.READY
-                                ).value,
-                                _timestamp(available_at) if available_at else None,
-                                action,
-                                reason,
-                                row["id"],
-                            ),
-                        )
-                        await broker._counter(cursor, row["queue"], "retried_total")
-                        outcome = FinishOutcome.RETRIED
-                else:
-                    await broker._dead_letter(cursor, row, now, "reject", reason, error)
-                    outcome = FinishOutcome.DEAD_LETTERED
-                await cursor.execute("COMMIT")
+                    await cursor.execute("COMMIT")
             except Exception:
                 await cursor.execute("ROLLBACK")
                 raise
+        if lease_lost_message is not None:
+            await metric(
+                broker.metrics, "lease_lost_total", queue=delivery.message.queue
+            )
+            raise LeaseLostError(lease_lost_message, metric_recorded=True)
         event_names = {
             FinishOutcome.ACKED: ("ack", "acked_total"),
             FinishOutcome.RETRIED: ("retry", "retried_total"),

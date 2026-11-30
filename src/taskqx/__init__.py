@@ -17,6 +17,7 @@ from .consistency import (
 )
 from .errors import (
     BrokerClosedError,
+    HandlerTimeoutError,
     LeaseLostError,
     PayloadDecodingError,
     RejectMessage,
@@ -75,6 +76,7 @@ __all__ = [
     "FinishOutcome",
     "FixedBackoff",
     "GaugeMetricsSink",
+    "HandlerTimeoutError",
     "HealthCheck",
     "HealthReport",
     "ImmediateBackoff",

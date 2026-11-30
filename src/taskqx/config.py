@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING
@@ -11,6 +12,29 @@ from .retry import RetryPolicy
 
 if TYPE_CHECKING:
     from .types import MessageStatus
+
+
+def normalize_duration_seconds(
+    value: float | timedelta | None,
+    label: str,
+    *,
+    allow_zero: bool = False,
+) -> float | None:
+    """校验并转换可选时长参数（秒或 timedelta）为有限秒数。"""
+    if value is None:
+        return None
+    qualifier = "非负" if allow_zero else "正"
+    if isinstance(value, bool):
+        raise ValidationError(f"{label} 必须为{qualifier}数或{qualifier}数 timedelta")
+    if isinstance(value, timedelta):
+        seconds = value.total_seconds()
+    elif isinstance(value, (int, float)):
+        seconds = float(value)
+    else:
+        raise ValidationError(f"{label} 必须为{qualifier}数或{qualifier}数 timedelta")
+    if not math.isfinite(seconds) or (seconds < 0 if allow_zero else seconds <= 0):
+        raise ValidationError(f"{label} 必须为{qualifier}数或{qualifier}数 timedelta")
+    return seconds
 
 
 def _validate_optional_non_negative_ttl(value: timedelta | None, label: str) -> None:
@@ -107,6 +131,7 @@ class QueueConfig:
     max_payload_bytes: int | None = None
     ack_tombstone_ttl: timedelta | None = None
     auto_cleanup: AutoCleanupConfig | None = None
+    handler_timeout: timedelta | float | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -141,3 +166,6 @@ class QueueConfig:
             self.auto_cleanup, AutoCleanupConfig
         ):
             raise ValidationError("QueueConfig.auto_cleanup 必须是 AutoCleanupConfig 或 None")
+        normalize_duration_seconds(
+            self.handler_timeout, "QueueConfig.handler_timeout", allow_zero=False
+        )

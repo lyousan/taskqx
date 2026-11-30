@@ -83,12 +83,14 @@ class RedisConsumer:
             options,
         )
         self._closed = False
+        self._closed_event = asyncio.Event()
 
     async def start(self) -> None:
         await self._broker.start()
 
     async def close(self) -> None:
         self._closed = True
+        self._closed_event.set()
 
     async def __aenter__(self) -> Self:
         await self.start()
@@ -107,5 +109,16 @@ class RedisConsumer:
             )
             if delivery is not None:
                 return delivery
-            await asyncio.sleep(self.options.poll_interval)
+            if self._closed:
+                break
+            if self.options.poll_interval > 0:
+                try:
+                    await asyncio.wait_for(
+                        self._closed_event.wait(), timeout=self.options.poll_interval
+                    )
+                    break
+                except asyncio.TimeoutError:
+                    pass
+            else:
+                await asyncio.sleep(0)
         raise StopAsyncIteration
