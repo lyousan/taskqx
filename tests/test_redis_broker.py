@@ -1208,10 +1208,11 @@ def test_redis_namespace_must_be_a_safe_persistent_identifier() -> None:
     class UnusedRedis:
         pass
 
-    for namespace in ("", "with:colon", "has{tag}", "中文", "x" * 256):
+    for namespace in ("", ":leading-colon", ":", "has{tag}", "中文", "x" * 256):
         with pytest.raises(ValidationError, match="namespace"):
             RedisBroker(UnusedRedis(), namespace=namespace)
 
+    assert RedisBroker(UnusedRedis(), namespace="with:colon")._namespace == "with:colon"
     assert (
         RedisBroker(
             UnusedRedis(), namespace="_legacy", allow_legacy_names=True

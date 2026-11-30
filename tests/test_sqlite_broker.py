@@ -632,12 +632,13 @@ async def test_explicit_invalid_dedup_ttl_never_falls_back_to_default(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "queue", ["", "contains space", "colon:name", "brace{name}", "中文", "x" * 256]
+    "queue", ["", "contains space", ":leading-colon", "brace{name}", "中文", "x" * 256]
 )
 async def test_queue_name_must_be_a_safe_persistent_identifier(queue: str) -> None:
     async with SQLiteBroker() as broker:
         with pytest.raises(ValidationError, match="queue"):
             await broker.submit(queue=queue, payload={})
+        assert (await broker.submit(queue="colon:name", payload={})).accepted
 
 
 @pytest.mark.asyncio
