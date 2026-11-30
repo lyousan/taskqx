@@ -9,8 +9,18 @@ from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Any, Generic, TypeVar, cast
 
+from .errors import ValidationError
+
 _UNSET = object()
 _PageItem = TypeVar("_PageItem")
+
+
+def validate_priority(priority: Any) -> int:
+    """Validate that message priority is a non-boolean integer."""
+
+    if isinstance(priority, bool) or not isinstance(priority, int):
+        raise ValidationError("priority 必须为整数")
+    return priority
 
 
 def utc_now() -> datetime:
@@ -67,6 +77,10 @@ class TaskMessage:
     available_at: datetime | None = None
     payload_schema_name: str | None = None
     payload_schema_version: str | None = None
+    priority: int = 0
+
+    def __post_init__(self) -> None:
+        validate_priority(self.priority)
 
     def clone(
         self,
@@ -83,6 +97,7 @@ class TaskMessage:
         max_attempts: int | None | object = _UNSET,
         delay: timedelta | None | object = _UNSET,
         payload_type: type[Any] | None = None,
+        priority: int | object = _UNSET,
     ) -> SubmitRequest:
         """Return an isolated submission draft derived from this message.
 
@@ -124,6 +139,7 @@ class TaskMessage:
                 if changed_payload or payload_type is not None
                 else self.payload_schema_version
             ),
+            priority=self.priority if priority is _UNSET else cast(int, priority),
         )
 
 
@@ -192,6 +208,7 @@ class SubmitRequest:
     payload_type: type[Any] | None = None
     payload_schema_name: str | None = None
     payload_schema_version: str | None = None
+    priority: int = 0
 
 
 @dataclass(frozen=True, slots=True)

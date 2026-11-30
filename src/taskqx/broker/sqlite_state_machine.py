@@ -65,7 +65,7 @@ class SQLiteStateMachine:
                 else:
                     row = await (
                         await cursor.execute(
-                            "SELECT * FROM messages WHERE queue=? AND status=? ORDER BY created_at, id LIMIT 1",
+                            "SELECT * FROM messages WHERE queue=? AND status=? ORDER BY priority DESC, created_at ASC, id ASC LIMIT 1",
                             (queue, MessageStatus.READY.value),
                         )
                     ).fetchone()

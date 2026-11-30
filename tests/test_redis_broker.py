@@ -1875,3 +1875,164 @@ async def test_redis_claim_lua_guards_against_concurrent_pause_race(
     assert delivery.message.id == submitted.message_id
     assert delivery.attempt == 1
     assert await delivery.ack() is FinishOutcome.ACKED
+
+
+@pytest.mark.asyncio
+async def test_redis_priority_out_of_order_claim_keeps_stream_ready_one_to_one_and_handles_race(
+    broker: RedisBroker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    low = await broker.submit(queue="jobs", payload={"tag": "low"}, priority=1)
+    high = await broker.submit(queue="jobs", payload={"tag": "high"}, priority=10)
+
+    # First claim drains high even though low entered stream earlier.
+    consumer = broker.consumer(
+        "jobs", options=ConsumerOptions(lease_seconds=30.0, poll_interval=0.005)
+    )
+    first = await asyncio.wait_for(consumer.__anext__(), timeout=2.0)
+    assert first.message.id == high.message_id
+    assert first.message.priority == 10
+
+    # While `high` is leased and `low` is ready: 1:1 stream <-> ready, zero PEL leak.
+    stream_entries = await broker._redis.xrange(broker._queue_key("jobs", "stream"), "-", "+")
+    assert len(stream_entries) == 1
+    entry_id, entry_fields = stream_entries[0]
+    assert entry_fields["message_id"] == low.message_id
+    low_hash = await broker._redis.hgetall(broker._message_key("jobs", low.message_id))
+    assert low_hash["status"] == "ready" and low_hash["entry_id"] == entry_id
+    high_hash = await broker._redis.hgetall(broker._message_key("jobs", high.message_id))
+    assert high_hash["status"] == "leased" and high_hash["entry_id"] == ""
+    pending = await broker._redis.xpending(
+        broker._queue_key("jobs", "stream"), broker._group_name()
+    )
+    assert int(pending["pending"]) == 0
+    assert (await broker.check_consistency("jobs")).consistent
+
+    # Inject a super-high message between ZRANGE and CLAIM to exercise Lua -3 race recovery.
+    original_zrange = broker._redis.zrange
+    injected = False
+
+    async def inject_super_after_zrange(
+        key: str, start: int, end: int, *args: object, **kwargs: object
+    ) -> object:
+        nonlocal injected
+        res = await original_zrange(key, start, end, *args, **kwargs)
+        if not injected and key == broker._queue_key("jobs", "priority") and start == 0 and end == 0:
+            injected = True
+            await broker.submit(queue="jobs", payload={"tag": "super"}, priority=100)
+        return res
+
+    monkeypatch.setattr(broker._redis, "zrange", inject_super_after_zrange)
+    second = await asyncio.wait_for(consumer.__anext__(), timeout=2.0)
+    monkeypatch.setattr(broker._redis, "zrange", original_zrange)
+    assert second.message.payload["tag"] == "super"
+    assert second.message.priority == 100
+
+    third = await asyncio.wait_for(consumer.__anext__(), timeout=2.0)
+    assert third.message.id == low.message_id
+
+    for delivery in (first, second, third):
+        assert await delivery.ack() is FinishOutcome.ACKED
+    await consumer.close()
+    assert (await broker.check_consistency("jobs")).consistent
+    assert await broker._redis.xlen(broker._queue_key("jobs", "stream")) == 0
+    assert await broker._redis.zcard(broker._queue_key("jobs", "priority")) == 0
+
+
+@pytest.mark.asyncio
+async def test_redis_priority_consistency_detects_and_repairs_priority_index_corruption(
+    broker: RedisBroker,
+) -> None:
+    high = await broker.submit(queue="jobs", payload={"tag": "high"}, priority=12)
+    low = await broker.submit(queue="jobs", payload={"tag": "low"}, priority=1)
+    done = await broker.submit(queue="jobs", payload={"tag": "done"}, priority=20)
+    consumer = broker.consumer(
+        "jobs", options=ConsumerOptions(lease_seconds=10.0, poll_interval=0.005)
+    )
+    d_done = await asyncio.wait_for(consumer.__anext__(), timeout=2.0)
+    assert d_done.message.id == done.message_id
+    await d_done.ack()
+    await consumer.close()
+
+    prio_key = broker._queue_key("jobs", "priority")
+    high_member = await broker._redis.hget(
+        broker._message_key("jobs", high.message_id), "priority_member"
+    )
+    assert high_member
+    # 1. Missing priority index on ready message
+    await broker._redis.zrem(prio_key, high_member)
+    # 2. Stale priority index member on ready message
+    low_member = await broker._redis.hget(
+        broker._message_key("jobs", low.message_id), "priority_member"
+    )
+    assert low_member
+    await broker._redis.zrem(prio_key, low_member)
+    await broker._redis.zadd(prio_key, {f"stale:0:0:{low.message_id}": 0.0})
+    # 3. Orphan priority index on acked message
+    await broker._redis.zadd(prio_key, {f"b:0:0:{done.message_id}": 0.0})
+
+    report = await broker.check_consistency("jobs")
+    issues = {(i.name, i.message_id) for i in report.issues}
+    assert ("missing_priority_index", high.message_id) in issues
+    assert ("stale_priority_index", low.message_id) in issues
+    assert ("orphan_priority_index", done.message_id) in issues
+
+    await broker.repair_consistency("jobs", dry_run=False)
+    assert (await broker.check_consistency("jobs")).consistent
+
+    # Priority ordering works normally after repair.
+    consumer2 = broker.consumer(
+        "jobs", options=ConsumerOptions(lease_seconds=10.0, poll_interval=0.005)
+    )
+    c1 = await asyncio.wait_for(consumer2.__anext__(), timeout=2.0)
+    c2 = await asyncio.wait_for(consumer2.__anext__(), timeout=2.0)
+    assert (c1.message.id, c2.message.id) == (high.message_id, low.message_id)
+    await c1.ack()
+    await c2.ack()
+    await consumer2.close()
+
+
+@pytest.mark.asyncio
+async def test_redis_priority_delete_queue_and_keyspace_migration(
+    broker: RedisBroker,
+) -> None:
+    low = await broker.submit(queue="jobs", payload={"tag": "low"}, priority=-4)
+    high = await broker.submit(queue="jobs", payload={"tag": "high"}, priority=14)
+    report = await broker.migrate_keyspace(dry_run=False, target_version="3")
+    assert report.migrated and not report.conflicts
+
+    cluster_broker = RedisBroker(
+        broker._redis,
+        namespace=broker._namespace,
+        cluster_mode=True,
+    )
+    try:
+        assert (await cluster_broker.check_consistency("jobs")).consistent
+        assert (
+            await broker._redis.zcard(cluster_broker._queue_key("jobs", "priority"))
+            == 2
+        )
+        consumer = cluster_broker.consumer(
+            "jobs", options=ConsumerOptions(lease_seconds=10.0, poll_interval=0.005)
+        )
+        first = await asyncio.wait_for(consumer.__anext__(), timeout=2.0)
+        second = await asyncio.wait_for(consumer.__anext__(), timeout=2.0)
+        assert (first.message.id, second.message.id) == (high.message_id, low.message_id)
+        await first.ack()
+        await second.ack()
+        await consumer.close()
+
+        await cluster_broker.submit(queue="jobs", payload={"tag": "drop"}, priority=3)
+        prio_key = cluster_broker._queue_key("jobs", "priority")
+        assert await broker._redis.exists(prio_key)
+        await cluster_broker.admin.delete_queue("jobs")
+        assert not await broker._redis.exists(prio_key)
+    finally:
+        await cluster_broker.close()
+        leftover = [
+            key
+            async for key in broker._redis.scan_iter(
+                match=f"{{{broker._namespace}:queue:*}}:*"
+            )
+        ]
+        if leftover:
+            await broker._redis.unlink(*leftover)

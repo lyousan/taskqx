@@ -32,6 +32,7 @@ from ._time import datetime_from_timestamp as _datetime
 from ._time import timestamp as _timestamp
 from .redis_calls import (
     delete_audit_batch_call,
+    priority_sort_key,
     replay_dead_letter_call,
     replay_expired_call,
 )
@@ -646,6 +647,7 @@ class RedisAdmin:
             for kind in (
                 "stream",
                 "ready",
+                "priority",
                 "leases",
                 "delayed",
                 "expiry",
@@ -899,6 +901,10 @@ class RedisAdmin:
                     new_dedup_key=new_key,
                     keep=keep,
                     replacement_ttl=ttl,
+                    priority=message.priority,
+                    prio_sort_key=priority_sort_key(
+                        message.priority, message.created_at
+                    ),
                 ),
             )
         )
@@ -989,6 +995,10 @@ class RedisAdmin:
                     new_dedup_key=new_key,
                     keep=keep,
                     replacement_ttl=ttl,
+                    priority=message.priority,
+                    prio_sort_key=priority_sort_key(
+                        message.priority, message.created_at
+                    ),
                 ),
             )
         )

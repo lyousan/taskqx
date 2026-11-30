@@ -24,6 +24,7 @@ _QUEUE_KINDS = (
     "expiry",
     "stream",
     "ready",
+    "priority",
     "stats",
     "meta",
     "dlq",
