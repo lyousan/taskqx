@@ -8,7 +8,10 @@ from pathlib import Path
 import pytest
 
 from taskqx import SQLiteBroker
-from taskqx.broker.sqlite_migrations import apply_sqlite_migrations
+from taskqx.broker.sqlite_migrations import (
+    CURRENT_SQLITE_SCHEMA_VERSION,
+    apply_sqlite_migrations,
+)
 
 
 @pytest.mark.asyncio
@@ -118,7 +121,7 @@ async def test_sqlite_migration_failure_rolls_back_and_can_resume() -> None:
                 "SELECT value FROM taskqx_schema WHERE key='version'"
             )
         ).fetchone()
-        assert version is not None and version[0] == "2"
+        assert version is not None and version[0] == str(CURRENT_SQLITE_SCHEMA_VERSION)
 
 
 @pytest.mark.asyncio

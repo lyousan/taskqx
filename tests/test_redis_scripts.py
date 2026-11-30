@@ -21,6 +21,8 @@ from taskqx.broker.redis_calls import (
     finish_call,
     pel_recover_batch_call,
     pel_recover_call,
+    priority_message_id,
+    priority_sort_key,
     reclaim_lease_batch_call,
     reclaim_lease_call,
     redis_cluster_slot,
@@ -173,6 +175,26 @@ def test_script_call_caches_sha1_uses_evalsha_and_reloads_on_noscript() -> None:
     asyncio.run(exercise())
 
 
+def test_priority_sort_key_orders_arbitrary_integers_desc_then_fifo() -> None:
+    t1 = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+    t2 = datetime(2026, 1, 2, 3, 4, 6, tzinfo=timezone.utc)
+    ordered = [
+        priority_sort_key(10**18, t2),
+        priority_sort_key(10, t1),
+        priority_sort_key(10, t2),
+        priority_sort_key(1, t1),
+        priority_sort_key(0, t1),
+        priority_sort_key(0, t2),
+        priority_sort_key(-1, t1),
+        priority_sort_key(-10, t1),
+        priority_sort_key(-(10**18), t1),
+    ]
+    assert ordered == sorted(ordered)
+    assert len({*ordered}) == len(ordered)
+    member = f"{priority_sort_key(5, t1)}:0000000000000001:msg:with:colon"
+    assert priority_message_id(member) == "msg:with:colon"
+
+
 def test_submission_call_layouts_match_lua_keys_and_argv() -> None:
     backend, submission = _Keyspace(), _submission()
     single = submit_call(backend, submission, "dedup")
@@ -186,6 +208,8 @@ def test_submission_call_layouts_match_lua_keys_and_argv() -> None:
         "ns:queue:jobs:stats",
         "ns:queue:jobs:ready",
         "ns:queue:jobs:delayed",
+        "ns:queue:jobs:priority",
+        "ns:queue:jobs:meta",
     )
     assert single.args == (
         "dedup",
@@ -204,12 +228,14 @@ def test_submission_call_layouts_match_lua_keys_and_argv() -> None:
         "workflow",
         "parent",
         "0",
+        "0",
+        priority_sort_key(0, submission.created_at),
     )
     batch = batch_submit_call(backend, [submission, _submission("m2")], ["dedup", ""])
     assert batch.script == BATCH_SUBMIT
-    assert len(batch.keys) == 16 and batch.keys[:8] == single.keys
-    assert batch.args[:17] == ("2", *single.args)
-    assert batch.args[17] == "" and batch.args[18] == "m2"
+    assert len(batch.keys) == 20 and batch.keys[:10] == single.keys
+    assert batch.args[:19] == ("2", *single.args)
+    assert batch.args[19] == "" and batch.args[20] == "m2"
 
 
 def test_delivery_and_maintenance_call_layouts_match_lua() -> None:
@@ -225,6 +251,7 @@ def test_delivery_and_maintenance_call_layouts_match_lua() -> None:
         lease_until=20,
         entry_id="1-0",
         expired_cleanup_ttl=60.0,
+        trigger_message_id="m0",
     )
     assert claim.script == CLAIM
     assert claim.keys == (
@@ -236,8 +263,21 @@ def test_delivery_and_maintenance_call_layouts_match_lua() -> None:
         "ns:queue:jobs:ready",
         "ns:queue:jobs:cleanup:expired",
         "ns:queue:jobs:meta",
+        "ns:queue:jobs:message:m0",
+        "ns:queue:jobs:priority",
     )
-    assert claim.args == ("10", "m1", "c", "d", "t", "20", "taskqx", "1-0", "60.0")
+    assert claim.args == (
+        "10",
+        "m1",
+        "c",
+        "d",
+        "t",
+        "20",
+        "taskqx",
+        "1-0",
+        "60.0",
+        "m0",
+    )
     finish = finish_call(
         backend,
         queue="jobs",
@@ -255,11 +295,12 @@ def test_delivery_and_maintenance_call_layouts_match_lua() -> None:
         expired_cleanup_ttl=600.0,
         dead_lettered_cleanup_ttl=-1.0,
     )
-    assert finish.script == FINISH and len(finish.keys) == 14
+    assert finish.script == FINISH and len(finish.keys) == 15
     assert (
         finish.keys[0] == "ns:queue:jobs:message:m1"
         and finish.keys[9] == "ns:queue:jobs:retention"
         and finish.keys[10] == "ns:queue:jobs:cleanup:acked"
+        and finish.keys[13] == "ns:queue:jobs:priority"
         and finish.keys[-1] == "ns:message-index"
     )
     assert finish.args == (
@@ -373,8 +414,11 @@ def test_replay_call_layouts_preserve_dedup_key_positions() -> None:
         "ns:queue:repairs:message:m1",
         "ns:message-index",
         "ns:queue:jobs:cleanup:dead_lettered",
+        "ns:queue:repairs:priority",
+        "ns:queue:repairs:meta",
     )
-    assert dlq.args == ("m1", "encoded", "repairs", "0", "0", "10", "0", "60")
+    assert dlq.args[:8] == ("m1", "encoded", "repairs", "0", "0", "10", "0", "60")
+    assert len(dlq.args) == 10
     eq = replay_expired_call(
         backend,
         source_queue="jobs",
@@ -389,17 +433,20 @@ def test_replay_call_layouts_preserve_dedup_key_positions() -> None:
         replacement_ttl=60,
     )
     assert eq.script == REPLAY_EXPIRED and eq.keys[1] == "ns:queue:jobs:eq"
-    assert eq.keys[-3:] == (
+    assert eq.keys[-5:] == (
         "ns:queue:repairs:message:m1",
         "ns:message-index",
         "ns:queue:jobs:cleanup:expired",
+        "ns:queue:repairs:priority",
+        "ns:queue:repairs:meta",
     )
-    assert eq.args == ("m1", "encoded", "0", "10", "1", "60", "repairs")
+    assert eq.args[:7] == ("m1", "encoded", "0", "10", "1", "60", "repairs")
+    assert len(eq.args) == 9
 
 
-def test_batch_submit_script_keeps_eight_keys_and_sixteen_args_per_item() -> None:
-    assert "index * 8" in BATCH_SUBMIT
-    assert "index * 16" in BATCH_SUBMIT
+def test_batch_submit_script_keeps_ten_keys_and_eighteen_args_per_item() -> None:
+    assert "index * 10" in BATCH_SUBMIT
+    assert "index * 18" in BATCH_SUBMIT
     assert "return output" in BATCH_SUBMIT
 
 
@@ -450,11 +497,12 @@ def test_batch_maintenance_call_layouts_and_lua_contracts() -> None:
         "ns:queue:jobs:eq",
         "ns:queue:jobs:expiry",
         "ns:queue:jobs:cleanup:expired",
+        "ns:queue:jobs:priority",
         "ns:queue:jobs:message:m1",
         "ns:queue:jobs:message:m2",
     )
     assert due_batch.args == ("100", "60.0", "m1", "m2")
-    assert "KEYS[6 + i]" in DUE_DELAYED_BATCH and "ARGV[2 + i]" in DUE_DELAYED_BATCH
+    assert "KEYS[7 + i]" in DUE_DELAYED_BATCH and "ARGV[2 + i]" in DUE_DELAYED_BATCH
     assert "return output" in DUE_DELAYED_BATCH
 
     exp_batch = expire_batch_call(
@@ -473,11 +521,12 @@ def test_batch_maintenance_call_layouts_and_lua_contracts() -> None:
         "ns:queue:jobs:ready",
         "ns:queue:jobs:delayed",
         "ns:queue:jobs:cleanup:expired",
+        "ns:queue:jobs:priority",
         "ns:queue:jobs:message:m1",
         "ns:queue:jobs:message:m2",
     )
     assert exp_batch.args == ("100", "taskqx", "60.0", "m1", "m2")
-    assert "KEYS[7 + i]" in EXPIRE_BATCH and "ARGV[3 + i]" in EXPIRE_BATCH
+    assert "KEYS[8 + i]" in EXPIRE_BATCH and "ARGV[3 + i]" in EXPIRE_BATCH
     assert "return output" in EXPIRE_BATCH
 
     reclaim_batch = reclaim_lease_batch_call(
@@ -499,11 +548,12 @@ def test_batch_maintenance_call_layouts_and_lua_contracts() -> None:
         "ns:queue:jobs:ready",
         "ns:queue:jobs:cleanup:expired",
         "ns:queue:jobs:cleanup:dead_lettered",
+        "ns:queue:jobs:priority",
         "ns:queue:jobs:message:m1",
         "ns:queue:jobs:message:m2",
     )
     assert reclaim_batch.args == ("100", "taskqx", "60.0", "120.0", "m1", "m2")
-    assert "KEYS[9 + i]" in RECLAIM_LEASE_BATCH and "ARGV[4 + i]" in RECLAIM_LEASE_BATCH
+    assert "KEYS[10 + i]" in RECLAIM_LEASE_BATCH and "ARGV[4 + i]" in RECLAIM_LEASE_BATCH
     assert "return output" in RECLAIM_LEASE_BATCH
 
     acked_batch = cleanup_acked_batch_call(
@@ -555,6 +605,7 @@ def test_cancel_message_call_layout_and_script_contract() -> None:
         "ns:queue:jobs:delayed",
         "ns:queue:jobs:expiry",
         "ns:queue:jobs:cleanup:cancelled",
+        "ns:queue:jobs:priority",
     )
     assert cancel.args == ("m1", "taskqx", "100", "abort", "30.0")
     assert all(key.startswith("ns:queue:jobs:") for key in cancel.keys)
@@ -709,6 +760,7 @@ def test_every_cluster_single_queue_script_call_maps_all_keys_to_one_slot(
             lease_until=20.0,
             entry_id="1-0",
             expired_cleanup_ttl=60.0,
+            trigger_message_id="m0",
         ),
         finish_call(
             backend,

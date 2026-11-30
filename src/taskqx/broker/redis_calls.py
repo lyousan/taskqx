@@ -12,6 +12,7 @@ import binascii
 import hashlib
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any, Protocol
 from weakref import WeakKeyDictionary
 
@@ -152,6 +153,54 @@ class RedisKeyspace(Protocol):
     def _group_name(self) -> str: ...
 
 
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_CREATED_US_OFFSET = 10**18
+
+
+def _invert_digits(digits: str) -> str:
+    return "".join(chr(105 - ord(ch)) for ch in digits)
+
+
+def priority_sort_key(priority: int, created_at: datetime) -> str:
+    """Encode ``(priority DESC, created_at ASC)`` into a fixed ASCII-sortable key."""
+
+    if priority > 0:
+        digits = str(priority)
+        if len(digits) > 9999:
+            raise ValueError("priority magnitude exceeds Redis sort-key precision")
+        prio_part = f"a{9999 - len(digits):04d}{_invert_digits(digits)}"
+    elif priority == 0:
+        prio_part = "b"
+    else:
+        digits = str(-priority)
+        if len(digits) > 9999:
+            raise ValueError("priority magnitude exceeds Redis sort-key precision")
+        prio_part = f"c{len(digits):04d}{digits}"
+    utc_dt = (
+        created_at.replace(tzinfo=timezone.utc)
+        if created_at.tzinfo is None
+        else created_at.astimezone(timezone.utc)
+    )
+    delta = utc_dt - _EPOCH
+    created_us = (delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds
+    return f"{prio_part}:{created_us + _CREATED_US_OFFSET:020d}"
+
+
+def priority_message_id(member: str) -> str:
+    """Extract ``message_id`` from ``{prio}:{created}:{seq}:{message_id}`` ZSet member."""
+
+    parts = member.split(":", 3)
+    return parts[3] if len(parts) == 4 else member
+
+
+def _resolved_priority_sort_key(
+    priority: int, prio_sort_key: str | None, now: float
+) -> str:
+    if prio_sort_key is not None:
+        return prio_sort_key
+    return priority_sort_key(priority, datetime.fromtimestamp(now, tz=timezone.utc))
+
+
 def submit_call(
     backend: RedisKeyspace,
     submission: PreparedSubmission,
@@ -159,7 +208,7 @@ def submit_call(
     *,
     max_queue_size: int | None = None,
 ) -> RedisScriptCall:
-    """Build the single-message submit call (eight keys, sixteen args)."""
+    """Build the single-message submit call (ten keys, eighteen args)."""
     expires_at = (
         submission.expires_at_ms / 1000 if submission.expires_at_ms is not None else 0
     )
@@ -180,6 +229,8 @@ def submit_call(
         backend._queue_key(submission.queue, "stats"),
         backend._queue_key(submission.queue, "ready"),
         backend._queue_key(submission.queue, "delayed"),
+        backend._queue_key(submission.queue, "priority"),
+        backend._queue_key(submission.queue, "meta"),
     )
     if cluster_mode:
         _ensure_same_cluster_slot(keys, context="SUBMIT")
@@ -210,6 +261,8 @@ def submit_call(
             submission.workflow_id or "",
             submission.parent_id or "",
             str(effective_max_queue_size or 0),
+            str(submission.priority),
+            priority_sort_key(submission.priority, submission.created_at),
         ),
     )
 
@@ -221,7 +274,7 @@ def batch_submit_call(
     *,
     max_queue_sizes: Sequence[int | None] | None = None,
 ) -> RedisScriptCall:
-    """Build one atomic batch-submit call (eight keys / sixteen args each)."""
+    """Build one atomic batch-submit call (ten keys / eighteen args each)."""
     if _is_cluster_mode(backend) and len({s.queue for s in submissions}) > 1:
         raise UnsupportedCapabilityError(
             "Cluster 模式下 BATCH_SUBMIT 不支持跨队列原子提交"
@@ -256,7 +309,9 @@ def claim_call(
     lease_until: float,
     entry_id: str,
     expired_cleanup_ttl: float = -1.0,
+    trigger_message_id: str | None = None,
 ) -> RedisScriptCall:
+    resolved_trigger = message_id if trigger_message_id is None else trigger_message_id
     return RedisScriptCall(
         CLAIM,
         (
@@ -268,6 +323,8 @@ def claim_call(
             backend._queue_key(queue, "ready"),
             backend._queue_key(queue, "cleanup:expired"),
             backend._queue_key(queue, "meta"),
+            backend._message_key(queue, resolved_trigger),
+            backend._queue_key(queue, "priority"),
         ),
         (
             str(now),
@@ -279,6 +336,7 @@ def claim_call(
             backend._group_name(),
             entry_id,
             str(expired_cleanup_ttl),
+            resolved_trigger,
         ),
     )
 
@@ -319,6 +377,7 @@ def finish_call(
             "cleanup:acked",
             "cleanup:expired",
             "cleanup:dead_lettered",
+            "priority",
         )
     )
     keys = (
@@ -436,6 +495,7 @@ def due_delayed_call(
                 "eq",
                 "expiry",
                 "cleanup:expired",
+                "priority",
             )
         ),
         (str(now), message_id, str(expired_cleanup_ttl)),
@@ -463,6 +523,7 @@ def due_delayed_batch_call(
                     "eq",
                     "expiry",
                     "cleanup:expired",
+                    "priority",
                 )
             ),
             *(backend._message_key(queue, message_id) for message_id in message_ids),
@@ -494,6 +555,7 @@ def expire_call(
                 "ready",
                 "delayed",
                 "cleanup:expired",
+                "priority",
             )
         ),
         (str(now), backend._group_name(), message_id, str(expired_cleanup_ttl)),
@@ -522,6 +584,7 @@ def expire_batch_call(
                     "ready",
                     "delayed",
                     "cleanup:expired",
+                    "priority",
                 )
             ),
             *(backend._message_key(queue, message_id) for message_id in message_ids),
@@ -556,6 +619,7 @@ def reclaim_lease_call(
                 "ready",
                 "cleanup:expired",
                 "cleanup:dead_lettered",
+                "priority",
             )
         ),
         (
@@ -593,6 +657,7 @@ def reclaim_lease_batch_call(
                     "ready",
                     "cleanup:expired",
                     "cleanup:dead_lettered",
+                    "priority",
                 )
             ),
             *(backend._message_key(queue, message_id) for message_id in message_ids),
@@ -699,6 +764,8 @@ def _replay_keys(
         backend._message_key(target_queue, message_id),
         source_msg_key if cluster_mode else backend._message_index_key(),
         backend._queue_key(source_queue, cleanup_kind),
+        backend._queue_key(target_queue, "priority"),
+        backend._queue_key(target_queue, "meta"),
     )
     if cluster_mode:
         _ensure_same_cluster_slot(keys, context="REPLAY")
@@ -719,6 +786,8 @@ def replay_dead_letter_call(
     new_dedup_key: str,
     keep: bool,
     replacement_ttl: int,
+    priority: int = 0,
+    prio_sort_key: str | None = None,
 ) -> RedisScriptCall:
     return RedisScriptCall(
         REPLAY_DEAD_LETTER,
@@ -741,6 +810,8 @@ def replay_dead_letter_call(
             str(now),
             "1" if keep else "0",
             str(replacement_ttl),
+            str(priority),
+            _resolved_priority_sort_key(priority, prio_sort_key, now),
         ),
     )
 
@@ -758,6 +829,8 @@ def replay_expired_call(
     new_dedup_key: str,
     keep: bool,
     replacement_ttl: int,
+    priority: int = 0,
+    prio_sort_key: str | None = None,
 ) -> RedisScriptCall:
     return RedisScriptCall(
         REPLAY_EXPIRED,
@@ -779,6 +852,8 @@ def replay_expired_call(
             "1" if keep else "0",
             str(replacement_ttl),
             target_queue,
+            str(priority),
+            _resolved_priority_sort_key(priority, prio_sort_key, now),
         ),
     )
 
@@ -803,6 +878,7 @@ def cancel_message_call(
             backend._queue_key(queue, "delayed"),
             backend._queue_key(queue, "expiry"),
             backend._queue_key(queue, "cleanup:cancelled"),
+            backend._queue_key(queue, "priority"),
         ),
         (
             message_id,

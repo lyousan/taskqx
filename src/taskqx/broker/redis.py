@@ -74,13 +74,19 @@ from ..types import (
     SubmitResult,
     TaskMessage,
     utc_now,
+    validate_priority,
 )
 from ..worker import Handler, QueueSchedulingPolicy, QueueTarget, TaskWorker
 from ._time import datetime_from_timestamp as _datetime
 from ._time import new_id as _new_id
 from ._time import timestamp as _timestamp
 from .redis_admin import RedisAdmin
-from .redis_calls import is_nogroup_error, set_queue_paused_call
+from .redis_calls import (
+    is_nogroup_error,
+    priority_message_id,
+    priority_sort_key,
+    set_queue_paused_call,
+)
 from .redis_components import RedisConsumer, RedisDelivery, _RedisQueueReader
 from .redis_maintenance import RedisMaintenance
 from .redis_migration import migrate_redis_keyspace
@@ -88,6 +94,7 @@ from .redis_observability import RedisObservability
 from .redis_state_machine import RedisStateMachine
 
 logger = logging.getLogger(__name__)
+_PRIORITY_UNSET: Any = object()
 
 _MESSAGE_SUMMARY_FIELDS = (
     "queue",
@@ -129,6 +136,7 @@ class RedisBroker:
         high_throughput=True,
         batch_submit=True,
         batch_atomic=True,
+        priority=True,
         paginated_observation=True,
         stable_pagination_cursors=False,
         message_status_filter=True,
@@ -745,6 +753,7 @@ class RedisBroker:
                 "max_attempts": message.max_attempts,
                 "payload_schema_name": message.payload_schema_name,
                 "payload_schema_version": message.payload_schema_version,
+                "priority": message.priority,
             }
         )
         return base64.b64encode(raw).decode("ascii")
@@ -782,6 +791,7 @@ class RedisBroker:
             _datetime(value.get("available_at")),
             value.get("payload_schema_name"),
             value.get("payload_schema_version"),
+            value.get("priority", 0),
         )
 
     async def submit(
@@ -800,6 +810,7 @@ class RedisBroker:
         workflow_id: str | None = None,
         parent_id: str | None = None,
         payload_type: type[Any] | None = None,
+        priority: int = _PRIORITY_UNSET,
     ) -> SubmitResult:
         """Submit one draft or use the legacy keyword form.
 
@@ -827,6 +838,7 @@ class RedisBroker:
                     )
                 )
                 or payload is not PAYLOAD_UNSET
+                or priority is not _PRIORITY_UNSET
             ):
                 raise ValidationError("提交草稿不能与关键字参数混用")
             if not isinstance(submission, SubmitRequest):
@@ -847,6 +859,7 @@ class RedisBroker:
             workflow_id=workflow_id,
             parent_id=parent_id,
             payload_type=payload_type,
+            priority=0 if priority is _PRIORITY_UNSET else priority,
         )
 
     async def submit_from(self, message: TaskMessage, **overrides: Any) -> SubmitResult:
@@ -871,10 +884,12 @@ class RedisBroker:
         payload_type: type[Any] | None = None,
         payload_schema_name: str | None = None,
         payload_schema_version: str | None = None,
+        priority: int = 0,
     ) -> tuple[PreparedSubmission, TaskMessage]:
         """校验请求、生成 ID 并序列化；不在此处触碰 Redis 状态。"""
         self._ensure_open()
         self._validate_queue(queue)
+        priority_value = validate_priority(priority)
         self._submission_store_for(queue)
         if (dedup_key is None) != (dedup_scope is None):
             raise ValidationError("dedup_key 与 dedup_scope 必须同时提供")
@@ -919,6 +934,7 @@ class RedisBroker:
             available_at,
             schema.name if schema else payload_schema_name,
             schema.version if schema else payload_schema_version,
+            priority_value,
         )
         envelope = self._encode(message)
         if (
@@ -952,6 +968,7 @@ class RedisBroker:
             workflow_id=message.workflow_id,
             parent_id=message.parent_id,
             max_queue_size=config.max_queue_size,
+            priority=priority_value,
         )
         return prepared, message
 
@@ -2038,6 +2055,7 @@ class RedisBroker:
             kind: self._queue_key(queue, kind)
             for kind in (
                 "ready",
+                "priority",
                 "leases",
                 "delayed",
                 "dlq",
@@ -2049,6 +2067,13 @@ class RedisBroker:
         ready_ids = {
             _as_text(value) for value in await self._redis.zrange(keys["ready"], 0, -1)
         }
+        priority_members_by_id: dict[str, list[str]] = {}
+        for raw_member in await self._redis.zrange(keys["priority"], 0, -1):
+            member = _as_text(raw_member)
+            priority_members_by_id.setdefault(priority_message_id(member), []).append(
+                member
+            )
+        priority_ids = set(priority_members_by_id)
         lease_ids = {
             _as_text(value) for value in await self._redis.zrange(keys["leases"], 0, -1)
         }
@@ -2075,13 +2100,11 @@ class RedisBroker:
         }
         stream_ids = set(stream_by_id.values())
         pending_entry_ids: set[str] = set()
-        pending_available = True
         try:
             pending_entry_ids = await self._scan_pending_entry_ids(keys["stream"])
         except (
             Exception
         ) as exc:  # A missing group is separately reported by health_check().
-            pending_available = False
             logger.debug("could not inspect Redis pending entries", exc_info=exc)
 
         # Indexes alone are not a source of truth: a message can lose *all* its
@@ -2089,6 +2112,7 @@ class RedisBroker:
         # such total-loss corruption is still visible and repairable.
         message_ids = (
             ready_ids
+            | priority_ids
             | lease_ids
             | delayed_ids
             | cleanup_cancelled_ids
@@ -2116,8 +2140,12 @@ class RedisBroker:
             status = _as_text(fields.get("status", fields.get(b"status")))
             entry_id = _as_text(fields.get("entry_id", fields.get(b"entry_id")))
             expected = {
-                "ready": (("ready_index", ready_ids), ("stream_entry", stream_ids)),
-                "leased": (("lease_index", lease_ids), ("stream_entry", stream_ids)),
+                "ready": (
+                    ("ready_index", ready_ids),
+                    ("priority_index", priority_ids),
+                    ("stream_entry", stream_ids),
+                ),
+                "leased": (("lease_index", lease_ids),),
                 "delayed": (("delayed_index", delayed_ids),),
                 "dead_lettered": (("dlq_entry", set(dlq_ids)),),
                 "expired": (("eq_entry", set(eq_ids)),),
@@ -2128,19 +2156,29 @@ class RedisBroker:
             # The current entry ID, rather than merely any old entry for this
             # message, is the one that may be safely claimed or acknowledged.
             if (
-                status in {"ready", "leased"}
+                status == "ready"
                 and message_id in stream_ids
                 and stream_by_id.get(entry_id) != message_id
             ):
                 issues.append(ConsistencyIssue("stale_entry_id", message_id, entry_id))
-            if (
-                status == "leased"
-                and pending_available
-                and entry_id not in pending_entry_ids
-            ):
-                issues.append(ConsistencyIssue("missing_pel", message_id, entry_id))
+            if status == "ready" and message_id in priority_ids:
+                raw_prio_member = fields.get(
+                    "priority_member", fields.get(b"priority_member")
+                )
+                stored_member = (
+                    _as_text(raw_prio_member) if raw_prio_member is not None else ""
+                )
+                members = priority_members_by_id[message_id]
+                if (
+                    len(members) != 1
+                    or not stored_member
+                    or members[0] != stored_member
+                ):
+                    issues.append(ConsistencyIssue("stale_priority_index", message_id))
             if status != "ready" and message_id in ready_ids:
                 issues.append(ConsistencyIssue("orphan_ready_index", message_id))
+            if status != "ready" and message_id in priority_ids:
+                issues.append(ConsistencyIssue("orphan_priority_index", message_id))
             if status != "leased" and message_id in lease_ids:
                 issues.append(ConsistencyIssue("orphan_lease_index", message_id))
             if status != "delayed" and message_id in delayed_ids:
@@ -2149,7 +2187,7 @@ class RedisBroker:
                 issues.append(ConsistencyIssue("orphan_dlq_entry", message_id))
             if status != "expired" and message_id in eq_ids:
                 issues.append(ConsistencyIssue("orphan_eq_entry", message_id))
-            if status not in {"ready", "leased"} and message_id in stream_ids:
+            if status != "ready" and message_id in stream_ids:
                 issues.append(ConsistencyIssue("orphan_stream_entry", message_id))
             raw_cleanup_at = fields.get("cleanup_at", fields.get(b"cleanup_at"))
             has_cleanup_at = raw_cleanup_at is not None and _as_text(raw_cleanup_at) != ""
@@ -2198,13 +2236,7 @@ class RedisBroker:
             if pending_message_id is None:
                 issues.append(ConsistencyIssue("orphan_pel", detail=entry_id))
                 continue
-            fields = await self._redis.hgetall(
-                self._message_key(queue, pending_message_id)
-            )
-            if _as_text(fields.get("status", fields.get(b"status"))) != "leased":
-                issues.append(
-                    ConsistencyIssue("stale_pel", pending_message_id, entry_id)
-                )
+            issues.append(ConsistencyIssue("stale_pel", pending_message_id, entry_id))
         return ConsistencyReport(queue, "redis", self._namespace, tuple(issues))
 
     async def _scan_pending_entry_ids(self, stream: str) -> set[str]:
@@ -2239,6 +2271,8 @@ class RedisBroker:
         report = await self.check_consistency(queue)
         repairable_names = {
             "missing_ready_index",
+            "missing_priority_index",
+            "stale_priority_index",
             "missing_stream_entry",
             "stale_entry_id",
             "missing_lease_index",
@@ -2246,6 +2280,7 @@ class RedisBroker:
             "missing_dlq_entry",
             "missing_eq_entry",
             "orphan_ready_index",
+            "orphan_priority_index",
             "orphan_lease_index",
             "orphan_delayed_index",
             "orphan_dlq_entry",
@@ -2283,6 +2318,52 @@ class RedisBroker:
                     self._queue_key(queue, "ready"),
                     {issue.message_id: _timestamp(await self._now())},
                 )
+            elif issue.name in {"missing_priority_index", "stale_priority_index"}:
+                fields = await self._redis.hgetall(message_key)
+                if _as_text(fields.get("status", fields.get(b"status"))) != "ready":
+                    continue
+                await self._remove_priority_entries_for_message(queue, issue.message_id)
+                raw_prio = fields.get("priority", fields.get(b"priority"))
+                priority = (
+                    int(_as_text(raw_prio))
+                    if raw_prio not in (None, "", b"")
+                    else 0
+                )
+                raw_created = fields.get("created_at", fields.get(b"created_at"))
+                created_at = (
+                    datetime.fromtimestamp(float(_as_text(raw_created)), tz=timezone.utc)
+                    if raw_created not in (None, "", b"")
+                    else await self._now()
+                )
+                expected_prefix = f"{priority_sort_key(priority, created_at)}:"
+                raw_member = fields.get(
+                    "priority_member", fields.get(b"priority_member")
+                )
+                stored_member = (
+                    _as_text(raw_member) if raw_member is not None else ""
+                )
+                if (
+                    stored_member.startswith(expected_prefix)
+                    and priority_message_id(stored_member) == issue.message_id
+                ):
+                    prio_member = stored_member
+                else:
+                    seq = int(
+                        await self._redis.hincrby(
+                            self._queue_key(queue, "meta"), "priority_seq", 1
+                        )
+                    )
+                    prio_member = f"{expected_prefix}{seq:016d}:{issue.message_id}"
+                    await self._redis.hset(
+                        message_key,
+                        mapping={
+                            "priority": str(priority),
+                            "priority_member": prio_member,
+                        },
+                    )
+                await self._redis.zadd(
+                    self._queue_key(queue, "priority"), {prio_member: 0.0}
+                )
             elif issue.name in {"missing_stream_entry", "stale_entry_id"}:
                 fields = await self._redis.hgetall(message_key)
                 # A leased message without its PEL is deliberately not rebuilt:
@@ -2314,6 +2395,8 @@ class RedisBroker:
                 await self._redis.lpush(self._queue_key(queue, "dlq"), issue.message_id)
             elif issue.name == "missing_eq_entry":
                 await self._redis.lpush(self._queue_key(queue, "eq"), issue.message_id)
+            elif issue.name == "orphan_priority_index":
+                await self._remove_priority_entries_for_message(queue, issue.message_id)
             elif issue.name.startswith("orphan_ready"):
                 await self._redis.zrem(
                     self._queue_key(queue, "ready"), issue.message_id
@@ -2367,10 +2450,7 @@ class RedisBroker:
             elif issue.name == "orphan_stream_entry":
                 await self._remove_stream_entries_for_message(queue, issue.message_id)
                 fields = await self._redis.hgetall(message_key)
-                if fields and _as_text(fields.get("status", fields.get(b"status"))) not in {
-                    "ready",
-                    "leased",
-                }:
+                if fields and _as_text(fields.get("status", fields.get(b"status"))) != "ready":
                     await self._redis.hset(message_key, mapping={"entry_id": ""})
             elif issue.name == "cancelled_with_active_state":
                 fields = await self._redis.hgetall(message_key)
@@ -2406,6 +2486,20 @@ class RedisBroker:
         if stale_ids:
             await self._redis.xack(stream, self._group_name(), *stale_ids)
             await self._redis.xdel(stream, *stale_ids)
+
+    async def _remove_priority_entries_for_message(
+        self, queue: str, message_id: str
+    ) -> None:
+        """Remove all priority-index members belonging to ``message_id``."""
+
+        priority_key = self._queue_key(queue, "priority")
+        members = [
+            _as_text(raw_member)
+            for raw_member in await self._redis.zrange(priority_key, 0, -1)
+        ]
+        stale = [m for m in members if priority_message_id(m) == message_id]
+        if stale:
+            await self._redis.zrem(priority_key, *stale)
 
     async def migrate_keyspace(
         self, *, dry_run: bool = True, target_version: str | None = None

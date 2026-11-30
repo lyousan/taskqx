@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -18,6 +19,7 @@ from .redis_calls import (
     finish_call,
     is_nogroup_error,
     pel_recover_batch_call,
+    priority_message_id,
 )
 from .redis_components import RedisDelivery
 
@@ -34,6 +36,14 @@ class RedisStateMachine:
 
     def __init__(self, broker: RedisBroker) -> None:
         self._broker = broker
+        self._claim_locks: dict[str, asyncio.Lock] = {}
+
+    def _claim_lock(self, queue: str) -> asyncio.Lock:
+        lock = self._claim_locks.get(queue)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._claim_locks[queue] = lock
+        return lock
 
     async def claim(
         self, queue: str, consumer_id: str, lease_seconds: float
@@ -65,42 +75,85 @@ class RedisStateMachine:
     ) -> RedisDelivery | None:
         broker = self._broker
         broker._ensure_open()
-        message_id = _as_text(fields.get("message_id", fields.get(b"message_id")))
-        now = await broker._now()
-        delivery_id, token = broker._id_factory(), broker._id_factory()
-        lease_until = now + timedelta(seconds=lease_seconds)
-        status = int(
-            await broker._execute_queue_script(
-                queue,
-                claim_call(
-                    broker,
-                    queue=queue,
-                    message_id=message_id,
-                    now=_timestamp(now),
-                    consumer_id=consumer_id,
-                    delivery_id=delivery_id,
-                    token=token,
-                    lease_until=_timestamp(lease_until),
-                    entry_id=entry_id,
-                    expired_cleanup_ttl=broker._cleanup_ttl_seconds(
-                        queue, MessageStatus.EXPIRED
-                    ),
-                ),
-            )
+        trigger_message_id = _as_text(
+            fields.get("message_id", fields.get(b"message_id"))
         )
-        if status == -1:
+        target_id = trigger_message_id
+        current_entry_id = entry_id
+        status = 0
+        now: datetime
+        delivery_id = ""
+        token = ""
+        lease_until: datetime
+        expired_ids: list[str] = []
+        async with self._claim_lock(queue):
+            zrange = getattr(broker._redis, "zrange", None)
+            if callable(zrange):
+                top_members = await zrange(broker._queue_key(queue, "priority"), 0, 0)
+                if top_members:
+                    parsed = priority_message_id(_as_text(top_members[0]))
+                    if parsed:
+                        target_id = parsed
+            for _ in range(256):
+                now = await broker._now()
+                delivery_id, token = broker._id_factory(), broker._id_factory()
+                lease_until = now + timedelta(seconds=lease_seconds)
+                raw_result = await broker._execute_queue_script(
+                    queue,
+                    claim_call(
+                        broker,
+                        queue=queue,
+                        message_id=target_id,
+                        now=_timestamp(now),
+                        consumer_id=consumer_id,
+                        delivery_id=delivery_id,
+                        token=token,
+                        lease_until=_timestamp(lease_until),
+                        entry_id=current_entry_id,
+                        expired_cleanup_ttl=broker._cleanup_ttl_seconds(
+                            queue, MessageStatus.EXPIRED
+                        ),
+                        trigger_message_id=trigger_message_id,
+                    ),
+                )
+                if isinstance(raw_result, (list, tuple)):
+                    status = int(raw_result[0])
+                    next_entry = _as_text(raw_result[1]) if len(raw_result) > 1 else ""
+                    next_top = _as_text(raw_result[2]) if len(raw_result) > 2 else ""
+                else:
+                    status = int(raw_result)
+                    next_entry = ""
+                    next_top = ""
+                if status == -1:
+                    expired_ids.append(target_id)
+                    if next_entry:
+                        current_entry_id = next_entry
+                        target_id = next_top or trigger_message_id
+                        continue
+                    status = -1
+                    break
+                if status == -3:
+                    if next_entry:
+                        current_entry_id = next_entry
+                        target_id = next_top or trigger_message_id
+                        continue
+                    status = -3
+                    break
+                break
+            else:
+                status = 0
+        for expired_id in expired_ids:
             await broker._emit_maintenance_event(
                 queue,
-                message_id,
+                expired_id,
                 "expired",
                 MessageStatus.EXPIRED.value,
                 reason="expired_during_claim",
                 metric_name="expired_total",
             )
-            return None
         if status <= 0:
             return None
-        msg_fields = await broker._redis.hgetall(broker._message_key(queue, message_id))
+        msg_fields = await broker._redis.hgetall(broker._message_key(queue, target_id))
         delivery = RedisDelivery(
             broker,
             broker._decode(
