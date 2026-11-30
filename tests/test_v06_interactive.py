@@ -78,7 +78,7 @@ async def test_sqlite_message_summary_does_not_decode_payload(tmp_path: Path) ->
 async def test_textual_dashboard_handles_empty_queue_table() -> None:
     pytest.importorskip("textual")
 
-    from textual.widgets import DataTable
+    from textual.widgets import DataTable  # type: ignore[import-not-found]
 
     from taskqx.tui import build_tui_app
 
@@ -95,10 +95,16 @@ async def test_textual_dashboard_handles_empty_queue_table() -> None:
 @pytest.mark.asyncio
 async def test_textual_dashboard_browses_bounded_redacted_pages() -> None:
     pytest.importorskip("textual")
-    from rich.text import Text
-    from textual.containers import VerticalScroll
-    from textual.widgets import DataTable, Footer, Input, ListView, Static
-    from textual.widgets._footer import FooterKey
+    from rich.text import Text  # type: ignore[import-not-found]
+    from textual.containers import VerticalScroll  # type: ignore[import-not-found]
+    from textual.widgets import (  # type: ignore[import-not-found]
+        DataTable,
+        Footer,
+        Input,
+        ListView,
+        Static,
+    )
+    from textual.widgets._footer import FooterKey  # type: ignore[import-not-found]
 
     from taskqx.tui import build_tui_app
 
@@ -269,7 +275,7 @@ async def test_textual_dashboard_browses_bounded_redacted_pages() -> None:
 async def test_textual_dashboard_renders_reason_with_rich_markup_characters() -> None:
     pytest.importorskip("textual")
 
-    from textual.widgets import Static
+    from textual.widgets import Static  # type: ignore[import-not-found]
 
     from taskqx.tui import build_tui_app
 
@@ -293,7 +299,7 @@ async def test_textual_dashboard_renders_reason_with_rich_markup_characters() ->
 async def test_textual_dashboard_deletes_selected_queue_after_confirmation() -> None:
     pytest.importorskip("textual")
 
-    from textual.widgets import DataTable, Static
+    from textual.widgets import DataTable, Static  # type: ignore[import-not-found]
 
     from taskqx.tui import build_tui_app
 
@@ -331,7 +337,7 @@ async def test_textual_dashboard_deletes_selected_queue_after_confirmation() -> 
 async def test_textual_dashboard_loads_record_pages_on_demand() -> None:
     pytest.importorskip("textual")
 
-    from textual.widgets import DataTable
+    from textual.widgets import DataTable  # type: ignore[import-not-found]
 
     from taskqx.tui import build_tui_app
 
@@ -372,7 +378,7 @@ async def test_textual_dashboard_loads_record_pages_on_demand() -> None:
 async def test_textual_dashboard_activates_loaded_namespace_then_queue() -> None:
     pytest.importorskip("textual")
 
-    from textual.widgets import DataTable, Static
+    from textual.widgets import DataTable, Static  # type: ignore[import-not-found]
 
     from taskqx.tui import build_tui_app
 
@@ -483,7 +489,7 @@ async def test_textual_dashboard_skips_duplicate_message_summaries() -> None:
 async def test_textual_dashboard_keeps_status_interactive_while_queues_load() -> None:
     pytest.importorskip("textual")
 
-    from textual.widgets import DataTable
+    from textual.widgets import DataTable  # type: ignore[import-not-found]
 
     from taskqx.tui import build_tui_app
 
@@ -809,7 +815,7 @@ async def test_redis_textual_and_shell_smoke(capsys) -> None:  # type: ignore[no
     """Exercise the real Redis observation path through both interactive clients."""
     pytest.importorskip("textual")
 
-    from textual.widgets import DataTable
+    from textual.widgets import DataTable  # type: ignore[import-not-found]
 
     from taskqx.shell import _execute
     from taskqx.tui import build_tui_app
