@@ -14,7 +14,7 @@ from typing import Any, Literal, TypeVar, overload
 import aiosqlite
 
 from ..capabilities import BackendCapabilities, SubmissionCapabilities
-from ..config import QueueConfig
+from ..config import AutoCleanupConfig, QueueConfig
 from ..consistency import ConsistencyIssue, ConsistencyReport, RepairReport
 from ..errors import BrokerClosedError, SerializerUnavailableError, ValidationError
 from ..health import HealthCheck, HealthReport
@@ -105,6 +105,7 @@ class SQLiteBroker:
         queue_submission_profiles: Mapping[str, str] | None = None,
         queues: Mapping[str, QueueConfig] | None = None,
         default_ack_tombstone_ttl: timedelta = timedelta(minutes=5),
+        auto_cleanup: AutoCleanupConfig | None = None,
         event_sink: EventSink | None = None,
         events: EventSink | None = None,
         allow_legacy_names: bool = False,
@@ -120,6 +121,8 @@ class SQLiteBroker:
             or default_ack_tombstone_ttl.total_seconds() <= 0
         ):
             raise ValidationError("default_ack_tombstone_ttl 必须为正数 timedelta")
+        if auto_cleanup is not None and not isinstance(auto_cleanup, AutoCleanupConfig):
+            raise ValidationError("auto_cleanup 必须是 AutoCleanupConfig 或 None")
         self._database = str(database)
         self._connection: aiosqlite.Connection | None = None
         self._lock = asyncio.Lock()
@@ -129,6 +132,7 @@ class SQLiteBroker:
         self._default_max_attempts = default_max_attempts
         self._default_dedup_ttl = default_dedup_ttl
         self._default_ack_tombstone_ttl = default_ack_tombstone_ttl
+        self._default_auto_cleanup = auto_cleanup or AutoCleanupConfig()
         self._default_queue_config = QueueConfig(
             max_attempts=default_max_attempts, default_dedup_ttl=default_dedup_ttl
         )
@@ -177,7 +181,8 @@ class SQLiteBroker:
                 created_at REAL NOT NULL, available_at REAL, expires_at REAL, consumer_id TEXT,
                 delivery_id TEXT, lease_token TEXT, claimed_at REAL, lease_until REAL,
                 last_action TEXT, last_reason TEXT, acked_at REAL, retention_until REAL,
-                workflow_id TEXT, parent_id TEXT, payload_pruned INTEGER NOT NULL DEFAULT 0
+                cleanup_at REAL, workflow_id TEXT, parent_id TEXT,
+                payload_pruned INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_messages_claim ON messages(queue, status, created_at);
             CREATE INDEX IF NOT EXISTS idx_messages_lease ON messages(status, lease_until);
@@ -238,6 +243,10 @@ class SQLiteBroker:
             await self._connection.execute(
                 "ALTER TABLE messages ADD COLUMN retention_until REAL"
             )
+        if "cleanup_at" not in columns:
+            await self._connection.execute(
+                "ALTER TABLE messages ADD COLUMN cleanup_at REAL"
+            )
         if "workflow_id" not in columns:
             await self._connection.execute("ALTER TABLE messages ADD COLUMN workflow_id TEXT")
         if "parent_id" not in columns:
@@ -249,6 +258,10 @@ class SQLiteBroker:
         await self._connection.execute(
             "CREATE INDEX IF NOT EXISTS idx_messages_retention "
             "ON messages(queue, status, retention_until)"
+        )
+        await self._connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_messages_cleanup "
+            "ON messages(queue, status, cleanup_at)"
         )
         await self._connection.commit()
         await apply_sqlite_migrations(self._connection)
@@ -325,6 +338,10 @@ class SQLiteBroker:
 
     def _ack_tombstone_ttl(self, queue: str) -> timedelta:
         return self._queue_config(queue).ack_tombstone_ttl or self._default_ack_tombstone_ttl
+
+    def _auto_cleanup(self, queue: str) -> AutoCleanupConfig:
+        config = self._queue_config(queue).auto_cleanup
+        return self._default_auto_cleanup if config is None else config
 
     def _configure_submission_stores(
         self,
@@ -817,14 +834,26 @@ class SQLiteBroker:
         await self._maintenance.emit(events)
 
     async def _maintain(
-        self, cursor: aiosqlite.Cursor, now: datetime, queue: str | None = None
+        self,
+        cursor: aiosqlite.Cursor,
+        now: datetime,
+        queue: str | None = None,
+        *,
+        inline: bool = False,
     ) -> tuple[int, list[_MaintenanceEvent]]:
-        return await self._maintenance.maintain(cursor, now, queue)
+        return await self._maintenance.maintain(cursor, now, queue, inline=inline)
 
     async def maintain(self, queue: str | None = None) -> int:
         """按需运行维护；生产部署可周期性调用此方法。"""
 
         return await self._maintenance.run(queue)
+
+    async def cleanup(
+        self, queue: str | None = None, *, limit: int | None = None
+    ) -> int:
+        """按配置的保留策略批量清理已到期的终态消息。"""
+
+        return await self._maintenance.cleanup(queue, limit=limit)
 
     async def _finish(
         self,

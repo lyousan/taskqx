@@ -22,7 +22,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - run: uv sync --extra dev --extra redis --extra pydantic --locked
+      - run: uv sync --extra dev --extra redis --extra pydantic --extra tui --locked
       - run: uv run ruff check src tests
       - run: uv run mypy src tests
       - run: uv run pytest --cov=taskqx -q

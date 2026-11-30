@@ -13,6 +13,7 @@ from uuid import uuid4
 import pytest
 
 from taskqx import (
+    AutoCleanupConfig,
     ConsumerOptions,
     FinishOutcome,
     JsonSerializer,
@@ -1207,10 +1208,11 @@ def test_redis_namespace_must_be_a_safe_persistent_identifier() -> None:
     class UnusedRedis:
         pass
 
-    for namespace in ("", "with:colon", "has{tag}", "中文", "x" * 256):
+    for namespace in ("", ":leading-colon", ":", "has{tag}", "中文", "x" * 256):
         with pytest.raises(ValidationError, match="namespace"):
             RedisBroker(UnusedRedis(), namespace=namespace)
 
+    assert RedisBroker(UnusedRedis(), namespace="with:colon")._namespace == "with:colon"
     assert (
         RedisBroker(
             UnusedRedis(), namespace="_legacy", allow_legacy_names=True
@@ -1283,3 +1285,129 @@ async def test_ack_tombstone_scheduler_deletes_only_due_acked_messages(
     assert "envelope" not in state and state["payload_pruned"] == "1"
     assert await fast_broker._redis.zcard(fast_broker._queue_key("jobs", "retention")) == 0
     assert (await fast_broker.inspect("jobs")).acked_total == 1
+
+
+@pytest.mark.asyncio
+async def test_redis_auto_cleanup_deletes_acked_message_and_sets_pexpire(
+    broker: RedisBroker,
+) -> None:
+    fast_broker = RedisBroker(
+        broker._redis,
+        namespace=broker._namespace,
+        default_ack_tombstone_ttl=timedelta(milliseconds=30),
+        auto_cleanup=AutoCleanupConfig(acked_ttl=timedelta(milliseconds=80)),
+    )
+    submitted = await fast_broker.submit(queue="jobs", payload={"k": "v"})
+    assert await (await receive(fast_broker)).ack() is FinishOutcome.ACKED
+
+    msg_key = fast_broker._message_key("jobs", submitted.message_id)
+    assert await fast_broker._redis.pttl(msg_key) > 0
+    assert (
+        await fast_broker._redis.zcard(
+            fast_broker._queue_key("jobs", "cleanup:acked")
+        )
+        == 1
+    )
+
+    await asyncio.sleep(0.1)
+    assert await fast_broker.cleanup("jobs") == 1
+    assert await fast_broker._redis.exists(msg_key) == 0
+    assert (
+        await fast_broker._redis.hexists(
+            fast_broker._message_index_key(), submitted.message_id
+        )
+        == 0
+    )
+    assert (
+        await fast_broker._redis.zcard(
+            fast_broker._queue_key("jobs", "cleanup:acked")
+        )
+        == 0
+    )
+    assert (await fast_broker.inspect("jobs")).acked_total == 1
+    assert (await fast_broker.check_consistency("jobs")).consistent
+
+
+@pytest.mark.asyncio
+async def test_redis_immediate_ack_cleanup_deletes_synchronously(
+    broker: RedisBroker,
+) -> None:
+    fast_broker = RedisBroker(
+        broker._redis,
+        namespace=broker._namespace,
+        auto_cleanup=AutoCleanupConfig(acked_ttl=timedelta(0)),
+    )
+    submitted = await fast_broker.submit(queue="jobs", payload={"imm": True})
+    assert await (await receive(fast_broker)).ack() is FinishOutcome.ACKED
+
+    assert (
+        await fast_broker._redis.exists(
+            fast_broker._message_key("jobs", submitted.message_id)
+        )
+        == 0
+    )
+    assert (
+        await fast_broker._redis.hexists(
+            fast_broker._message_index_key(), submitted.message_id
+        )
+        == 0
+    )
+    assert (await fast_broker.inspect("jobs")).acked_total == 1
+
+
+@pytest.mark.asyncio
+async def test_redis_expired_and_dead_letter_cleanup_and_background_sweep(
+    broker: RedisBroker,
+) -> None:
+    fast_broker = RedisBroker(
+        broker._redis,
+        namespace=broker._namespace,
+        auto_cleanup=AutoCleanupConfig(
+            acked_ttl=timedelta(milliseconds=40),
+            expired_ttl=timedelta(milliseconds=40),
+            dead_lettered_ttl=timedelta(milliseconds=40),
+            interval=timedelta(milliseconds=10),
+        ),
+    )
+    now = await fast_broker._now()
+    exp_del = await fast_broker.submit(
+        queue="jobs", payload={"exp": 1}, expires_at=now - timedelta(seconds=1)
+    )
+    exp_keep = await fast_broker.submit(
+        queue="jobs", payload={"exp": 2}, expires_at=now - timedelta(seconds=1)
+    )
+    dlq_del = await fast_broker.submit(queue="jobs", payload={"dlq": 1})
+    dlq_keep = await fast_broker.submit(queue="jobs", payload={"dlq": 2})
+
+    d1 = await receive(fast_broker)
+    assert d1.message.id == dlq_del.message_id
+    await d1.reject(reason="bad")
+    d2 = await receive(fast_broker)
+    assert d2.message.id == dlq_keep.message_id
+    await d2.reject(reason="bad")
+
+    await fast_broker.admin.replay_expired(
+        "jobs", exp_keep.message_id, expires_at=None
+    )
+    await fast_broker.admin.replay_dead_letter("jobs", dlq_keep.message_id)
+
+    await asyncio.sleep(0.06)
+    assert await fast_broker.cleanup("jobs") == 2
+    assert await fast_broker.inspect_message(exp_del.message_id) is None
+    assert await fast_broker.inspect_message(dlq_del.message_id) is None
+    assert await fast_broker.inspect_message(exp_keep.message_id) is not None
+    assert await fast_broker.inspect_message(dlq_keep.message_id) is not None
+    assert (await fast_broker.check_consistency("jobs")).consistent
+
+    # Background cleanup triggered by consumer without explicit scheduler.
+    d_r1 = await receive(fast_broker)
+    assert await d_r1.ack() is FinishOutcome.ACKED
+    d_r2 = await receive(fast_broker)
+    assert await d_r2.ack() is FinishOutcome.ACKED
+    await asyncio.sleep(0.06)
+    assert await fast_broker._claim("jobs", "bg-cleaner", 30.0) is None
+    await asyncio.sleep(0.05)
+    assert await fast_broker._redis.zcard(
+        fast_broker._queue_key("jobs", "cleanup:acked")
+    ) == 0
+    await fast_broker._maintenance.close()

@@ -371,7 +371,7 @@ class SQLiteAdmin:
                 await cursor.execute(
                     "UPDATE messages SET queue=?, envelope=?, status=?, attempt=?, consumer_id=NULL, "
                     "delivery_id=NULL, lease_token=NULL, claimed_at=NULL, lease_until=NULL, "
-                    "last_action='replayed' WHERE id=?",
+                    "cleanup_at=NULL, last_action='replayed' WHERE id=?",
                     (
                         replayed.queue,
                         self._broker._message_json(replayed),
@@ -451,7 +451,7 @@ class SQLiteAdmin:
                 await cursor.execute(
                     "UPDATE messages SET queue=?, envelope=?, status=?, expires_at=?, consumer_id=NULL, "
                     "delivery_id=NULL, lease_token=NULL, claimed_at=NULL, lease_until=NULL, "
-                    "last_action='replayed' WHERE id=?",
+                    "cleanup_at=NULL, last_action='replayed' WHERE id=?",
                     (
                         message.queue,
                         self._broker._message_json(message),

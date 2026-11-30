@@ -101,9 +101,11 @@ scheduler = broker.scheduler(interval=timedelta(seconds=1))
 await scheduler.run()  # 在独立进程或服务任务中运行；取消或 close() 时退出
 ```
 
-ACK 会自动成为可查询的 tombstone，默认保留 5 分钟。可用 `QueueConfig(ack_tombstone_ttl=...)`
-或 broker 的 `default_ack_tombstone_ttl=` 调整队列策略；不需要在每次 `submit()` 时传参。scheduler
-（或显式 `maintain()`）只会在 tombstone 到期后删除仍为 ACKED 的消息，累计计数不受影响。
+ACK 会自动成为可查询的 tombstone，默认保留 5 分钟，随后在默认开启的 `AutoCleanupConfig` 下于
+1 小时后彻底清理消息记录与 Redis 索引（累计统计始终保留）。可通过 `QueueConfig(ack_tombstone_ttl=...)`、
+`QueueConfig(auto_cleanup=...)` 或 broker 级 `auto_cleanup=AutoCleanupConfig(...)` 调整保留时长、
+扩展至 `expired_ttl` / `dead_lettered_ttl`、配置 `acked_ttl=timedelta(0)` 立即删除或关闭清理；
+也可按需调用 `await broker.cleanup()` 手动批量回收。
 
 `TaskMessage.clone()` 返回深拷贝、可提交的 `SubmitRequest` 草稿，不会复用来源 message ID、
 创建时间或投递状态。默认 `parent_id` 指向来源消息，dedup 三元组默认清除；传入

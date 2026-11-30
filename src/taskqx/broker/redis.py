@@ -14,7 +14,7 @@ from typing import Any, Literal, overload
 from typing_extensions import Self
 
 from ..capabilities import BackendCapabilities, SubmissionCapabilities
-from ..config import QueueConfig
+from ..config import AutoCleanupConfig, QueueConfig
 from ..consistency import (
     ConsistencyIssue,
     ConsistencyReport,
@@ -132,6 +132,7 @@ class RedisBroker:
         consistency_pel_page_size: int = 1_000,
         queues: Mapping[str, QueueConfig] | None = None,
         default_ack_tombstone_ttl: timedelta = timedelta(minutes=5),
+        auto_cleanup: AutoCleanupConfig | None = None,
         event_sink: EventSink | None = None,
         events: EventSink | None = None,
         allow_legacy_names: bool = False,
@@ -153,6 +154,8 @@ class RedisBroker:
             or default_ack_tombstone_ttl.total_seconds() <= 0
         ):
             raise ValidationError("default_ack_tombstone_ttl 必须为正数 timedelta")
+        if auto_cleanup is not None and not isinstance(auto_cleanup, AutoCleanupConfig):
+            raise ValidationError("auto_cleanup 必须是 AutoCleanupConfig 或 None")
         validate_persistent_name(
             namespace, label="namespace", allow_legacy=allow_legacy_names
         )
@@ -166,6 +169,7 @@ class RedisBroker:
             max_attempts=default_max_attempts, default_dedup_ttl=default_dedup_ttl
         )
         self._default_ack_tombstone_ttl = default_ack_tombstone_ttl
+        self._default_auto_cleanup = auto_cleanup or AutoCleanupConfig()
         self._queues = dict(queues or {})
         for queue, config in self._queues.items():
             validate_persistent_name(
@@ -282,6 +286,14 @@ class RedisBroker:
     def _ack_tombstone_ttl(self, queue: str) -> timedelta:
         return self._queue_config(queue).ack_tombstone_ttl or self._default_ack_tombstone_ttl
 
+    def _auto_cleanup(self, queue: str) -> AutoCleanupConfig:
+        config = self._queue_config(queue).auto_cleanup
+        return self._default_auto_cleanup if config is None else config
+
+    def _cleanup_ttl_seconds(self, queue: str, status: MessageStatus) -> float:
+        ttl = self._auto_cleanup(queue).ttl_for(status)
+        return -1.0 if ttl is None else ttl.total_seconds()
+
     def _configure_submission_stores(
         self,
         submission_store: Any | None,
@@ -349,8 +361,9 @@ class RedisBroker:
     async def close(self) -> None:
         """关闭底层异步 Redis client。"""
         if not self._closed:
-            await self._redis.aclose()
             self._closed = True
+            await self._maintenance.close()
+            await self._redis.aclose()
 
     def select_namespace(self, namespace: str) -> None:
         """Switch this broker's observation and operation namespace."""
@@ -640,6 +653,21 @@ class RedisBroker:
             await self._redis.hset(
                 self._message_index_key(), prepared.message_id, prepared.queue
             )
+            if prepared.status == MessageStatus.EXPIRED.value:
+                expired_ttl = self._auto_cleanup(prepared.queue).ttl_for(
+                    MessageStatus.EXPIRED
+                )
+                if expired_ttl is not None:
+                    cleanup_at = _timestamp(prepared.created_at + expired_ttl)
+                    await self._redis.hset(
+                        self._message_key(prepared.queue, prepared.message_id),
+                        "cleanup_at",
+                        str(cleanup_at),
+                    )
+                    await self._redis.zadd(
+                        self._queue_key(prepared.queue, "cleanup:expired"),
+                        {prepared.message_id: cleanup_at},
+                    )
         await self._submission_observer.record(prepared, message, result)
 
     def _reconstruct_replay_message(
@@ -840,6 +868,12 @@ class RedisBroker:
     async def maintain(self, queue: str | None = None) -> int:
         """回收已到期租约，并把 READY/LEASED 的过期消息移入 EQ。"""
         return await self._maintenance.run(queue)
+
+    async def cleanup(
+        self, queue: str | None = None, *, limit: int | None = None
+    ) -> int:
+        """按配置的保留策略批量清理已到期的终态消息。"""
+        return await self._maintenance.cleanup(queue, limit=limit)
 
     async def inspect(self, queue: str) -> QueueStats:
         """读取队列实时计数与累计计数。"""

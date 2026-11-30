@@ -8,7 +8,7 @@ from .broker import (
     SQLiteSubmissionStore,
 )
 from .capabilities import BackendCapabilities, DedupGuarantee, SubmissionCapabilities
-from .config import QueueConfig
+from .config import AutoCleanupConfig, QueueConfig
 from .consistency import (
     ConsistencyIssue,
     ConsistencyReport,
@@ -58,6 +58,7 @@ from .types import (
 from .worker import TaskWorker
 
 __all__ = [
+    "AutoCleanupConfig",
     "BackendCapabilities",
     "BackendScheduler",
     "BatchSubmitItemResult",

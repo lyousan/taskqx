@@ -27,7 +27,7 @@ class RedisStateMachine:
         self, queue: str, consumer_id: str, lease_seconds: float
     ) -> RedisDelivery | None:
         broker = self._broker
-        await broker.maintain(queue)
+        await broker._maintenance.run(queue, inline=True)
         await broker._ensure_group(queue)
         now = await broker._now()
         received = await broker._redis.xreadgroup(
@@ -55,6 +55,9 @@ class RedisStateMachine:
                 token=token,
                 lease_until=_timestamp(lease_until),
                 entry_id=entry_id,
+                expired_cleanup_ttl=broker._cleanup_ttl_seconds(
+                    queue, MessageStatus.EXPIRED
+                ),
             ).execute(broker._redis)
         )
         if status == -1:
@@ -104,6 +107,7 @@ class RedisStateMachine:
             raise ValidationError("max_attempts 必须大于等于 1")
         queue, message_id = delivery.message.queue, delivery.message.id
         error_type = type(error).__name__ if error else ""
+        acked_ttl = broker._auto_cleanup(queue).ttl_for(MessageStatus.ACKED)
         result = int(
             await finish_call(
                 broker,
@@ -120,6 +124,15 @@ class RedisStateMachine:
                 else None,
                 max_attempts=max_attempts,
                 ack_tombstone_ttl=broker._ack_tombstone_ttl(queue).total_seconds(),
+                acked_cleanup_ttl=broker._cleanup_ttl_seconds(
+                    queue, MessageStatus.ACKED
+                ),
+                expired_cleanup_ttl=broker._cleanup_ttl_seconds(
+                    queue, MessageStatus.EXPIRED
+                ),
+                dead_lettered_cleanup_ttl=broker._cleanup_ttl_seconds(
+                    queue, MessageStatus.DEAD_LETTERED
+                ),
             ).execute(broker._redis)
         )
         if result == 0:
@@ -136,6 +149,9 @@ class RedisStateMachine:
         await broker._observability.finished(
             delivery, outcome, reason=reason, error_type=error_type or None
         )
+        if outcome is FinishOutcome.ACKED and acked_ttl == timedelta(0):
+            await metric(broker.metrics, "cleaned_total", 1, queue=queue)
+        broker._maintenance.maybe_schedule_background_cleanup(queue)
         return outcome
 
     async def extend(self, delivery: RedisDelivery, seconds: float | None) -> datetime:
@@ -158,6 +174,9 @@ class RedisStateMachine:
                 delivery_id=delivery.delivery_id,
                 token=delivery._lease_token,
                 lease_until=_timestamp(until),
+                expired_cleanup_ttl=broker._cleanup_ttl_seconds(
+                    delivery.message.queue, MessageStatus.EXPIRED
+                ),
             ).execute(broker._redis)
         )
         if result == -1:

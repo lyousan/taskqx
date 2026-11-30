@@ -35,6 +35,7 @@ class SQLiteStateMachine:
         await broker.start()
         now = broker._now()
         maintenance_events: list[_MaintenanceEvent] = []
+        cleaned_counts: dict[str, int] = {}
         updated: aiosqlite.Row | None = None
         delivery_id = token = ""
         lease_until = now
@@ -43,7 +44,13 @@ class SQLiteStateMachine:
             cursor = await broker._connection.cursor()
             await cursor.execute("BEGIN IMMEDIATE")
             try:
-                _, maintenance_events = await broker._maintain(cursor, now, queue)
+                (
+                    _,
+                    maintenance_events,
+                    cleaned_counts,
+                ) = await broker._maintenance.maintain_detail(
+                    cursor, now, queue, inline=True
+                )
                 row = await (
                     await cursor.execute(
                         "SELECT * FROM messages WHERE queue=? AND status=? ORDER BY created_at, id LIMIT 1",
@@ -78,6 +85,9 @@ class SQLiteStateMachine:
                 await cursor.execute("ROLLBACK")
                 raise
         await broker._emit_maintenance_events(maintenance_events)
+        for item_queue, cleaned in cleaned_counts.items():
+            if cleaned > 0:
+                await metric(broker.metrics, "cleaned_total", cleaned, queue=item_queue)
         if updated is None:
             return None
         message = broker._decode_message(
@@ -177,6 +187,7 @@ class SQLiteStateMachine:
         broker = self._broker
         await broker.start()
         now = broker._now()
+        cleaned_immediately = False
         async with broker._lock:
             assert broker._connection is not None
             cursor = await broker._connection.cursor()
@@ -211,20 +222,40 @@ class SQLiteStateMachine:
                     )
                     outcome = FinishOutcome.EXPIRED
                 elif action == "ack":
-                    retention_until = now + broker._ack_tombstone_ttl(row["queue"])
-                    await cursor.execute(
-                        "UPDATE messages SET status=?, last_delivery_id=delivery_id, "
-                        "last_consumer_id=consumer_id, consumer_id=NULL, delivery_id=NULL, "
-                        "lease_token=NULL, claimed_at=NULL, lease_until=NULL, last_action=?, "
-                        "last_reason=NULL, acked_at=?, retention_until=? WHERE id=?",
-                        (
-                            MessageStatus.ACKED.value,
-                            action,
-                            _timestamp(now),
-                            _timestamp(retention_until),
-                            row["id"],
-                        ),
+                    acked_ttl = broker._auto_cleanup(row["queue"]).ttl_for(
+                        MessageStatus.ACKED
                     )
+                    if acked_ttl == timedelta(0):
+                        await cursor.execute(
+                            "DELETE FROM messages WHERE id=?", (row["id"],)
+                        )
+                        cleaned_immediately = True
+                    else:
+                        tombstone_ttl = broker._ack_tombstone_ttl(row["queue"])
+                        cleanup_at = (
+                            _timestamp(now + acked_ttl)
+                            if acked_ttl is not None
+                            else None
+                        )
+                        retention_until = (
+                            _timestamp(now + tombstone_ttl)
+                            if acked_ttl is None or acked_ttl > tombstone_ttl
+                            else None
+                        )
+                        await cursor.execute(
+                            "UPDATE messages SET status=?, last_delivery_id=delivery_id, "
+                            "last_consumer_id=consumer_id, consumer_id=NULL, delivery_id=NULL, "
+                            "lease_token=NULL, claimed_at=NULL, lease_until=NULL, last_action=?, "
+                            "last_reason=NULL, acked_at=?, retention_until=?, cleanup_at=? WHERE id=?",
+                            (
+                                MessageStatus.ACKED.value,
+                                action,
+                                _timestamp(now),
+                                retention_until,
+                                cleanup_at,
+                                row["id"],
+                            ),
+                        )
                     await broker._counter(cursor, row["queue"], "acked_total")
                     outcome = FinishOutcome.ACKED
                 elif action == "retry":
@@ -291,6 +322,8 @@ class SQLiteStateMachine:
             serializer_name=broker._serializer.name,
             serializer_version=broker._serializer.version,
         )
+        if cleaned_immediately:
+            await metric(broker.metrics, "cleaned_total", 1, queue=delivery.message.queue)
         return outcome
 
     async def counter(self, cursor: aiosqlite.Cursor, queue: str, column: str) -> None:
@@ -326,12 +359,17 @@ class SQLiteStateMachine:
                 "".join(traceback.format_exception(error)) if error else None,
             ),
         )
+        dlq_ttl = self._broker._auto_cleanup(row["queue"]).ttl_for(
+            MessageStatus.DEAD_LETTERED
+        )
+        cleanup_at = _timestamp(now + dlq_ttl) if dlq_ttl is not None else None
         await cursor.execute(
-            "UPDATE messages SET status=?, last_delivery_id=delivery_id, last_consumer_id=consumer_id, consumer_id=NULL, delivery_id=NULL, lease_token=NULL, claimed_at=NULL, lease_until=NULL, last_action=?, last_reason=? WHERE id=?",
+            "UPDATE messages SET status=?, last_delivery_id=delivery_id, last_consumer_id=consumer_id, consumer_id=NULL, delivery_id=NULL, lease_token=NULL, claimed_at=NULL, lease_until=NULL, last_action=?, last_reason=?, cleanup_at=? WHERE id=?",
             (
                 MessageStatus.DEAD_LETTERED.value,
                 last_action or source,
                 reason,
+                cleanup_at,
                 row["id"],
             ),
         )
@@ -357,7 +395,11 @@ class SQLiteStateMachine:
             "INSERT OR REPLACE INTO expired_messages VALUES (?, ?, ?, ?, ?)",
             (message_id, row["queue"], attempt, old_status.value, _timestamp(now)),
         )
+        expired_ttl = self._broker._auto_cleanup(row["queue"]).ttl_for(
+            MessageStatus.EXPIRED
+        )
+        cleanup_at = _timestamp(now + expired_ttl) if expired_ttl is not None else None
         await cursor.execute(
-            "UPDATE messages SET status=?, last_delivery_id=delivery_id, last_consumer_id=consumer_id, consumer_id=NULL, delivery_id=NULL, lease_token=NULL, claimed_at=NULL, lease_until=NULL, last_action='expired' WHERE id=?",
-            (MessageStatus.EXPIRED.value, message_id),
+            "UPDATE messages SET status=?, last_delivery_id=delivery_id, last_consumer_id=consumer_id, consumer_id=NULL, delivery_id=NULL, lease_token=NULL, claimed_at=NULL, lease_until=NULL, last_action='expired', cleanup_at=? WHERE id=?",
+            (MessageStatus.EXPIRED.value, cleanup_at, message_id),
         )

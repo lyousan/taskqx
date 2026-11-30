@@ -41,6 +41,8 @@ if ARGV[7] == '0' then if KEYS[6] ~= '' and redis.call('GET', KEYS[6]) == ARGV[1
 if KEYS[8] ~= KEYS[1] then redis.call('HSET', KEYS[8], unpack(fields)); redis.call('DEL', KEYS[1]) end
 local entry = redis.call('XADD', KEYS[3], '*', 'message_id', ARGV[1], 'envelope', ARGV[2])
 redis.call('HSET', KEYS[8], 'envelope', ARGV[2], 'queue', ARGV[3], 'status', 'ready', 'entry_id', entry, 'attempt', ARGV[4], 'last_action', 'replayed')
+redis.call('HDEL', KEYS[8], 'cleanup_at'); redis.call('PERSIST', KEYS[8])
+if KEYS[10] and KEYS[10] ~= '' then redis.call('ZREM', KEYS[10], ARGV[1]) end
 redis.call('HSET', KEYS[9], ARGV[1], ARGV[3])
 if ARGV[5] ~= '0' then redis.call('ZADD', KEYS[4], ARGV[5], ARGV[1]) end
 redis.call('ZADD', KEYS[5], ARGV[6], ARGV[1]); return 1
@@ -54,6 +56,8 @@ if ARGV[5] == '0' then if KEYS[6] ~= '' and redis.call('GET', KEYS[6]) == ARGV[1
 if KEYS[8] ~= KEYS[1] then redis.call('HSET', KEYS[8], unpack(fields)); redis.call('DEL', KEYS[1]) end
 local entry = redis.call('XADD', KEYS[3], '*', 'message_id', ARGV[1], 'envelope', ARGV[2])
 redis.call('HSET', KEYS[8], 'envelope', ARGV[2], 'queue', ARGV[7], 'status', 'ready', 'entry_id', entry, 'expires_at', ARGV[3], 'last_action', 'replayed')
+redis.call('HDEL', KEYS[8], 'cleanup_at'); redis.call('PERSIST', KEYS[8])
+if KEYS[10] and KEYS[10] ~= '' then redis.call('ZREM', KEYS[10], ARGV[1]) end
 redis.call('HSET', KEYS[9], ARGV[1], ARGV[7])
 if ARGV[3] ~= '0' then redis.call('ZADD', KEYS[4], ARGV[3], ARGV[1]) end
 redis.call('ZADD', KEYS[5], ARGV[4], ARGV[1]); return 1
@@ -73,7 +77,10 @@ if state ~= 'ready' or redis.call('HGET', KEYS[1], 'entry_id') ~= ARGV[8] then r
 local expires = tonumber(redis.call('HGET', KEYS[1], 'expires_at') or '0')
 if expires > 0 and expires <= tonumber(ARGV[1]) then
   redis.call('HSET', KEYS[1], 'status', 'expired', 'last_action', 'expired', 'expired_at', ARGV[1], 'status_at_expiry', 'ready')
-  redis.call('XACK', KEYS[5], ARGV[7], ARGV[8]); redis.call('XDEL', KEYS[5], ARGV[8]); redis.call('LPUSH', KEYS[3], ARGV[2]); redis.call('ZREM', KEYS[4], ARGV[2]); redis.call('ZREM', KEYS[6], ARGV[2]); return -1
+  redis.call('XACK', KEYS[5], ARGV[7], ARGV[8]); redis.call('XDEL', KEYS[5], ARGV[8]); redis.call('LPUSH', KEYS[3], ARGV[2]); redis.call('ZREM', KEYS[4], ARGV[2]); redis.call('ZREM', KEYS[6], ARGV[2])
+  local exp_ttl = tonumber(ARGV[9] or '-1')
+  if exp_ttl and exp_ttl >= 0 then local cleanup_at = tonumber(ARGV[1]) + exp_ttl; redis.call('HSET', KEYS[1], 'cleanup_at', cleanup_at); redis.call('ZADD', KEYS[7], cleanup_at, ARGV[2]) end
+  return -1
 end
 local attempt = redis.call('HINCRBY', KEYS[1], 'attempt', 1)
 redis.call('HSET', KEYS[1], 'status', 'leased', 'consumer_id', ARGV[3], 'delivery_id', ARGV[4], 'lease_token', ARGV[5], 'claimed_at', ARGV[1], 'lease_until', ARGV[6], 'last_action', '', 'entry_id', ARGV[8])
@@ -87,14 +94,19 @@ local expires = tonumber(redis.call('HGET', KEYS[1], 'expires_at') or '0')
 if expires > 0 and expires <= now then
   local entry = redis.call('HGET', KEYS[1], 'entry_id'); redis.call('XACK', KEYS[3], ARGV[5], entry); redis.call('XDEL', KEYS[3], entry)
   redis.call('HSET', KEYS[1], 'status', 'expired', 'last_action', 'expired', 'expired_at', now, 'status_at_expiry', 'leased', 'last_delivery_id', ARGV[1]); redis.call('HDEL', KEYS[1], 'consumer_id', 'delivery_id', 'lease_token', 'claimed_at', 'lease_until')
-  redis.call('ZREM', KEYS[2], ARGV[4]); redis.call('ZREM', KEYS[4], ARGV[4]); redis.call('LPUSH', KEYS[5], ARGV[4]); return -1
+  redis.call('ZREM', KEYS[2], ARGV[4]); redis.call('ZREM', KEYS[4], ARGV[4]); redis.call('LPUSH', KEYS[5], ARGV[4])
+  local exp_ttl = tonumber(ARGV[6] or '-1')
+  if exp_ttl and exp_ttl >= 0 then local cleanup_at = now + exp_ttl; redis.call('HSET', KEYS[1], 'cleanup_at', cleanup_at); redis.call('ZADD', KEYS[6], cleanup_at, ARGV[4]) end
+  return -1
 end
 redis.call('HSET', KEYS[1], 'lease_until', ARGV[3]); redis.call('ZADD', KEYS[2], ARGV[3], ARGV[4]); return 1
 """
 
-# KEYS: message, leases, expiry, stream, eq, stats, dlq, ready, delayed, retention.
+# KEYS: message, leases, expiry, stream, eq, stats, dlq, ready, delayed, retention,
+# cleanup:acked, cleanup:expired, cleanup:dead_lettered, message_index.
 # ARGV: action, delivery_id, token, now, message_id, reason, error_type, group,
-# retry_available_at, requested_max_attempts, ack_tombstone_ttl.
+# retry_available_at, requested_max_attempts, ack_tombstone_ttl,
+# acked_cleanup_ttl, expired_cleanup_ttl, dead_lettered_cleanup_ttl.
 FINISH = """
 local status = redis.call('HGET', KEYS[1], 'status'); local current = redis.call('HGET', KEYS[1], 'delivery_id')
 if status ~= 'leased' then if redis.call('HGET', KEYS[1], 'last_delivery_id') == ARGV[2] and redis.call('HGET', KEYS[1], 'last_action') == ARGV[1] then return 2 end; return 0 end
@@ -102,18 +114,40 @@ if current ~= ARGV[2] or redis.call('HGET', KEYS[1], 'lease_token') ~= ARGV[3] o
 local entry = redis.call('HGET', KEYS[1], 'entry_id'); local expires = tonumber(redis.call('HGET', KEYS[1], 'expires_at') or '0')
 if expires > 0 and expires <= tonumber(ARGV[4]) then
   redis.call('HSET', KEYS[1], 'status', 'expired', 'last_action', 'expired', 'expired_at', ARGV[4], 'status_at_expiry', 'leased', 'last_delivery_id', ARGV[2]); redis.call('HDEL', KEYS[1], 'consumer_id', 'delivery_id', 'lease_token', 'claimed_at', 'lease_until')
-  redis.call('XACK', KEYS[4], ARGV[8], entry); redis.call('XDEL', KEYS[4], entry); redis.call('ZREM', KEYS[2], ARGV[5]); redis.call('ZREM', KEYS[3], ARGV[5]); redis.call('ZREM', KEYS[8], ARGV[5]); redis.call('ZREM', KEYS[9], ARGV[5]); redis.call('LPUSH', KEYS[5], ARGV[5]); return 3
+  redis.call('XACK', KEYS[4], ARGV[8], entry); redis.call('XDEL', KEYS[4], entry); redis.call('ZREM', KEYS[2], ARGV[5]); redis.call('ZREM', KEYS[3], ARGV[5]); redis.call('ZREM', KEYS[8], ARGV[5]); redis.call('ZREM', KEYS[9], ARGV[5]); redis.call('LPUSH', KEYS[5], ARGV[5])
+  local exp_ttl = tonumber(ARGV[13] or '-1')
+  if exp_ttl and exp_ttl >= 0 then local cleanup_at = tonumber(ARGV[4]) + exp_ttl; redis.call('HSET', KEYS[1], 'cleanup_at', cleanup_at); redis.call('ZADD', KEYS[12], cleanup_at, ARGV[5]) end
+  return 3
 end
 local attempt = tonumber(redis.call('HGET', KEYS[1], 'attempt')); local stored_max = tonumber(redis.call('HGET', KEYS[1], 'max_attempts')); local requested_max = tonumber(ARGV[10]); local max_attempts = (requested_max > 0 and math.min(stored_max, requested_max)) or stored_max
 redis.call('ZREM', KEYS[2], ARGV[5])
 if ARGV[1] == 'ack' then
-  redis.call('XACK', KEYS[4], ARGV[8], entry); redis.call('XDEL', KEYS[4], entry); local retention_until = tonumber(ARGV[4]) + tonumber(ARGV[11]); redis.call('HSET', KEYS[1], 'status', 'acked', 'last_action', 'ack', 'last_delivery_id', ARGV[2], 'acked_at', ARGV[4], 'retention_until', retention_until); redis.call('HDEL', KEYS[1], 'consumer_id', 'delivery_id', 'lease_token', 'claimed_at', 'lease_until'); redis.call('ZREM', KEYS[3], ARGV[5]); redis.call('ZADD', KEYS[10], retention_until, ARGV[5]); redis.call('HINCRBY', KEYS[6], 'acked_total', 1); return 4
+  redis.call('XACK', KEYS[4], ARGV[8], entry); redis.call('XDEL', KEYS[4], entry); redis.call('ZREM', KEYS[3], ARGV[5])
+  local ack_ttl = tonumber(ARGV[12] or '-1')
+  if ack_ttl == 0 then
+    redis.call('UNLINK', KEYS[1]); redis.call('HDEL', KEYS[14], ARGV[5]); redis.call('ZREM', KEYS[10], ARGV[5]); redis.call('ZREM', KEYS[11], ARGV[5])
+  else
+    redis.call('HSET', KEYS[1], 'status', 'acked', 'last_action', 'ack', 'last_delivery_id', ARGV[2], 'acked_at', ARGV[4]); redis.call('HDEL', KEYS[1], 'consumer_id', 'delivery_id', 'lease_token', 'claimed_at', 'lease_until')
+    local tombstone_ttl = tonumber(ARGV[11])
+    if ack_ttl < 0 or ack_ttl > tombstone_ttl then
+      local retention_until = tonumber(ARGV[4]) + tombstone_ttl
+      redis.call('HSET', KEYS[1], 'retention_until', retention_until); redis.call('ZADD', KEYS[10], retention_until, ARGV[5])
+    end
+    if ack_ttl > 0 then
+      local cleanup_at = tonumber(ARGV[4]) + ack_ttl
+      redis.call('HSET', KEYS[1], 'cleanup_at', cleanup_at); redis.call('ZADD', KEYS[11], cleanup_at, ARGV[5]); redis.call('PEXPIRE', KEYS[1], math.max(1, math.ceil(ack_ttl * 1000)))
+    end
+  end
+  redis.call('HINCRBY', KEYS[6], 'acked_total', 1); return 4
 elseif ARGV[1] == 'retry' and attempt < max_attempts then
   redis.call('XACK', KEYS[4], ARGV[8], entry); redis.call('XDEL', KEYS[4], entry); local next_status = 'ready'; local new_entry = ''
   if tonumber(ARGV[9]) > 0 then next_status = 'delayed'; redis.call('ZADD', KEYS[9], ARGV[9], ARGV[5]) else new_entry = redis.call('XADD', KEYS[4], '*', 'message_id', ARGV[5], 'envelope', redis.call('HGET', KEYS[1], 'envelope')); redis.call('ZADD', KEYS[8], ARGV[4], ARGV[5]) end
   redis.call('HSET', KEYS[1], 'status', next_status, 'entry_id', new_entry, 'available_at', ARGV[9], 'last_action', 'retry', 'last_reason', ARGV[6], 'last_delivery_id', ARGV[2]); redis.call('HDEL', KEYS[1], 'consumer_id', 'delivery_id', 'lease_token', 'claimed_at', 'lease_until'); redis.call('HINCRBY', KEYS[6], 'retried_total', 1); return 5
 else
-  local source = ARGV[1] == 'reject' and 'reject' or 'retry_limit'; redis.call('XACK', KEYS[4], ARGV[8], entry); redis.call('XDEL', KEYS[4], entry); redis.call('HSET', KEYS[1], 'status', 'dead_lettered', 'last_action', ARGV[1], 'last_reason', ARGV[6], 'dead_source', source, 'failed_at', ARGV[4], 'error_type', ARGV[7], 'last_delivery_id', ARGV[2]); redis.call('HDEL', KEYS[1], 'consumer_id', 'delivery_id', 'lease_token', 'claimed_at', 'lease_until'); redis.call('ZREM', KEYS[3], ARGV[5]); redis.call('LPUSH', KEYS[7], ARGV[5]); redis.call('HINCRBY', KEYS[6], 'dead_lettered_total', 1); return 6
+  local source = ARGV[1] == 'reject' and 'reject' or 'retry_limit'; redis.call('XACK', KEYS[4], ARGV[8], entry); redis.call('XDEL', KEYS[4], entry); redis.call('HSET', KEYS[1], 'status', 'dead_lettered', 'last_action', ARGV[1], 'last_reason', ARGV[6], 'dead_source', source, 'failed_at', ARGV[4], 'error_type', ARGV[7], 'last_delivery_id', ARGV[2]); redis.call('HDEL', KEYS[1], 'consumer_id', 'delivery_id', 'lease_token', 'claimed_at', 'lease_until'); redis.call('ZREM', KEYS[3], ARGV[5]); redis.call('LPUSH', KEYS[7], ARGV[5]); redis.call('HINCRBY', KEYS[6], 'dead_lettered_total', 1)
+  local dlq_ttl = tonumber(ARGV[14] or '-1')
+  if dlq_ttl and dlq_ttl >= 0 then local cleanup_at = tonumber(ARGV[4]) + dlq_ttl; redis.call('HSET', KEYS[1], 'cleanup_at', cleanup_at); redis.call('ZADD', KEYS[13], cleanup_at, ARGV[5]) end
+  return 6
 end
 """
 
@@ -124,7 +158,10 @@ if redis.call('HGET', KEYS[1], 'status') ~= 'delayed' then return 0 end
 local available = tonumber(redis.call('HGET', KEYS[1], 'available_at') or '0'); if available == 0 or available > tonumber(ARGV[1]) then return 0 end
 local expires = tonumber(redis.call('HGET', KEYS[1], 'expires_at') or '0')
 if expires > 0 and expires <= tonumber(ARGV[1]) then
-  redis.call('HSET', KEYS[1], 'status', 'expired', 'last_action', 'expired', 'expired_at', ARGV[1], 'status_at_expiry', 'delayed', 'last_delivery_id', ''); redis.call('ZREM', KEYS[2], ARGV[2]); redis.call('ZREM', KEYS[3], ARGV[2]); redis.call('ZREM', KEYS[6], ARGV[2]); redis.call('LPUSH', KEYS[5], ARGV[2]); return 2
+  redis.call('HSET', KEYS[1], 'status', 'expired', 'last_action', 'expired', 'expired_at', ARGV[1], 'status_at_expiry', 'delayed', 'last_delivery_id', ''); redis.call('ZREM', KEYS[2], ARGV[2]); redis.call('ZREM', KEYS[3], ARGV[2]); redis.call('ZREM', KEYS[6], ARGV[2]); redis.call('LPUSH', KEYS[5], ARGV[2])
+  local exp_ttl = tonumber(ARGV[3] or '-1')
+  if exp_ttl and exp_ttl >= 0 then local cleanup_at = tonumber(ARGV[1]) + exp_ttl; redis.call('HSET', KEYS[1], 'cleanup_at', cleanup_at); redis.call('ZADD', KEYS[7], cleanup_at, ARGV[2]) end
+  return 2
 end
 local entry = redis.call('XADD', KEYS[4], '*', 'message_id', ARGV[2], 'envelope', redis.call('HGET', KEYS[1], 'envelope'))
 redis.call('HSET', KEYS[1], 'status', 'ready', 'entry_id', entry, 'available_at', '', 'last_action', 'due'); redis.call('ZREM', KEYS[2], ARGV[2]); redis.call('ZADD', KEYS[3], ARGV[1], ARGV[2]); return 1
@@ -135,18 +172,27 @@ local status = redis.call('HGET', KEYS[1], 'status'); local expires = tonumber(r
 if (status ~= 'ready' and status ~= 'leased' and status ~= 'delayed') or expires == 0 or expires > tonumber(ARGV[1]) then return 0 end
 local entry = redis.call('HGET', KEYS[1], 'entry_id'); if entry and entry ~= '' then redis.call('XACK', KEYS[4], ARGV[2], entry); redis.call('XDEL', KEYS[4], entry) end
 redis.call('HSET', KEYS[1], 'status', 'expired', 'last_action', 'expired', 'expired_at', ARGV[1], 'status_at_expiry', status, 'last_delivery_id', redis.call('HGET', KEYS[1], 'delivery_id') or ''); redis.call('HDEL', KEYS[1], 'consumer_id', 'delivery_id', 'lease_token', 'claimed_at', 'lease_until')
-redis.call('ZREM', KEYS[2], ARGV[3]); redis.call('ZREM', KEYS[3], ARGV[3]); redis.call('ZREM', KEYS[6], ARGV[3]); redis.call('ZREM', KEYS[7], ARGV[3]); redis.call('LPUSH', KEYS[5], ARGV[3]); return 1
+redis.call('ZREM', KEYS[2], ARGV[3]); redis.call('ZREM', KEYS[3], ARGV[3]); redis.call('ZREM', KEYS[6], ARGV[3]); redis.call('ZREM', KEYS[7], ARGV[3]); redis.call('LPUSH', KEYS[5], ARGV[3])
+local exp_ttl = tonumber(ARGV[4] or '-1')
+if exp_ttl and exp_ttl >= 0 then local cleanup_at = tonumber(ARGV[1]) + exp_ttl; redis.call('HSET', KEYS[1], 'cleanup_at', cleanup_at); redis.call('ZADD', KEYS[8], cleanup_at, ARGV[3]) end
+return 1
 """
 
 RECLAIM_LEASE = """
 if redis.call('HGET', KEYS[1], 'status') ~= 'leased' or tonumber(redis.call('HGET', KEYS[1], 'lease_until') or '0') > tonumber(ARGV[1]) then return 0 end
 local entry = redis.call('HGET', KEYS[1], 'entry_id'); local expires = tonumber(redis.call('HGET', KEYS[1], 'expires_at') or '0'); redis.call('XACK', KEYS[4], ARGV[2], entry); redis.call('XDEL', KEYS[4], entry); redis.call('ZREM', KEYS[2], ARGV[3])
 if expires > 0 and expires <= tonumber(ARGV[1]) then
-  redis.call('HSET', KEYS[1], 'status', 'expired', 'last_action', 'expired', 'expired_at', ARGV[1], 'status_at_expiry', 'leased', 'last_delivery_id', redis.call('HGET', KEYS[1], 'delivery_id') or ''); redis.call('HDEL', KEYS[1], 'consumer_id', 'delivery_id', 'lease_token', 'claimed_at', 'lease_until'); redis.call('ZREM', KEYS[3], ARGV[3]); redis.call('LPUSH', KEYS[7], ARGV[3]); return 3
+  redis.call('HSET', KEYS[1], 'status', 'expired', 'last_action', 'expired', 'expired_at', ARGV[1], 'status_at_expiry', 'leased', 'last_delivery_id', redis.call('HGET', KEYS[1], 'delivery_id') or ''); redis.call('HDEL', KEYS[1], 'consumer_id', 'delivery_id', 'lease_token', 'claimed_at', 'lease_until'); redis.call('ZREM', KEYS[3], ARGV[3]); redis.call('LPUSH', KEYS[7], ARGV[3])
+  local exp_ttl = tonumber(ARGV[4] or '-1')
+  if exp_ttl and exp_ttl >= 0 then local cleanup_at = tonumber(ARGV[1]) + exp_ttl; redis.call('HSET', KEYS[1], 'cleanup_at', cleanup_at); redis.call('ZADD', KEYS[9], cleanup_at, ARGV[3]) end
+  return 3
 end
 local attempt = tonumber(redis.call('HGET', KEYS[1], 'attempt')); local maximum = tonumber(redis.call('HGET', KEYS[1], 'max_attempts'))
 if attempt >= maximum then
-  redis.call('HSET', KEYS[1], 'status', 'dead_lettered', 'dead_source', 'lease_timeout', 'last_action', 'lease_timeout', 'last_delivery_id', redis.call('HGET', KEYS[1], 'delivery_id') or ''); redis.call('HDEL', KEYS[1], 'consumer_id', 'delivery_id', 'lease_token', 'claimed_at', 'lease_until'); redis.call('ZREM', KEYS[3], ARGV[3]); redis.call('LPUSH', KEYS[5], ARGV[3]); redis.call('HINCRBY', KEYS[6], 'dead_lettered_total', 1); return 2
+  redis.call('HSET', KEYS[1], 'status', 'dead_lettered', 'dead_source', 'lease_timeout', 'last_action', 'lease_timeout', 'last_delivery_id', redis.call('HGET', KEYS[1], 'delivery_id') or ''); redis.call('HDEL', KEYS[1], 'consumer_id', 'delivery_id', 'lease_token', 'claimed_at', 'lease_until'); redis.call('ZREM', KEYS[3], ARGV[3]); redis.call('LPUSH', KEYS[5], ARGV[3]); redis.call('HINCRBY', KEYS[6], 'dead_lettered_total', 1)
+  local dlq_ttl = tonumber(ARGV[5] or '-1')
+  if dlq_ttl and dlq_ttl >= 0 then local cleanup_at = tonumber(ARGV[1]) + dlq_ttl; redis.call('HSET', KEYS[1], 'cleanup_at', cleanup_at); redis.call('ZADD', KEYS[10], cleanup_at, ARGV[3]) end
+  return 2
 else
   local next_entry = redis.call('XADD', KEYS[4], '*', 'message_id', ARGV[3], 'envelope', redis.call('HGET', KEYS[1], 'envelope')); redis.call('HSET', KEYS[1], 'status', 'ready', 'entry_id', next_entry, 'last_action', 'reclaimed', 'last_delivery_id', redis.call('HGET', KEYS[1], 'delivery_id') or ''); redis.call('HDEL', KEYS[1], 'consumer_id', 'delivery_id', 'lease_token', 'claimed_at', 'lease_until'); redis.call('ZADD', KEYS[8], ARGV[1], ARGV[3]); redis.call('HINCRBY', KEYS[6], 'reclaimed_total', 1)
 end
@@ -162,6 +208,41 @@ if status ~= 'acked' then redis.call('ZREM', KEYS[2], ARGV[2]); return 0 end
 local retention_until = tonumber(redis.call('HGET', KEYS[1], 'retention_until') or '0')
 if retention_until == 0 or retention_until > tonumber(ARGV[1]) then return 0 end
 redis.call('HDEL', KEYS[1], 'envelope'); redis.call('HSET', KEYS[1], 'payload_pruned', '1'); redis.call('ZREM', KEYS[2], ARGV[2]); return 1
+"""
+
+# Batch-remove due terminal messages (message hash via UNLINK, global lookup index,
+# cleanup/retention ZSets, and tail-first DLQ/EQ list entries).
+# KEYS: cleanup_zset, retention_zset, audit_list_or_empty, message_index, *message_keys
+# ARGV: now, expected_status, *message_ids
+CLEANUP_TERMINAL = """
+local now = tonumber(ARGV[1]); local expected = ARGV[2]; local cleaned = 0
+local has_audit = (expected == 'dead_lettered' or expected == 'expired') and KEYS[3] ~= ''
+for i = 1, (#ARGV - 2) do
+  local msg_key = KEYS[4 + i]; local msg_id = ARGV[2 + i]
+  local status = redis.call('HGET', msg_key, 'status')
+  if not status then
+    if has_audit then redis.call('LREM', KEYS[3], -1, msg_id) end
+    local removed_z = redis.call('ZREM', KEYS[1], msg_id)
+    redis.call('ZREM', KEYS[2], msg_id)
+    local removed_idx = redis.call('HDEL', KEYS[4], msg_id)
+    if removed_z > 0 or removed_idx > 0 then cleaned = cleaned + 1 end
+  elseif status ~= expected then
+    redis.call('ZREM', KEYS[1], msg_id)
+  else
+    local cleanup_at = tonumber(redis.call('HGET', msg_key, 'cleanup_at') or '0')
+    if cleanup_at == 0 then
+      redis.call('ZREM', KEYS[1], msg_id)
+    elseif cleanup_at <= now then
+      if has_audit then redis.call('LREM', KEYS[3], -1, msg_id) end
+      redis.call('UNLINK', msg_key)
+      redis.call('HDEL', KEYS[4], msg_id)
+      redis.call('ZREM', KEYS[1], msg_id)
+      redis.call('ZREM', KEYS[2], msg_id)
+      cleaned = cleaned + 1
+    end
+  end
+end
+return cleaned
 """
 
 # Single submit: eight keys; arguments mirror RedisSubmissionStore.submit.

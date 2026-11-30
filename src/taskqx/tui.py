@@ -45,7 +45,7 @@ def build_tui_app(
         loaded_namespace = namespace
 
 
-    from rich.text import Text
+    from rich.text import Text  # type: ignore[import-not-found]
     from textual.app import App, ComposeResult  # type: ignore[import-not-found]
     from textual.binding import Binding, BindingType  # type: ignore[import-not-found]
     from textual.containers import (  # type: ignore[import-not-found]

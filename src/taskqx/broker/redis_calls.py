@@ -8,15 +8,18 @@ be asserted without a Redis server.
 from __future__ import annotations
 
 import base64
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
 from ..submission.base import PreparedSubmission
+from ..types import MessageStatus
 from ._time import timestamp as _timestamp
 from .redis_scripts import (
     BATCH_SUBMIT,
     CLAIM,
     CLEANUP_ACKED,
+    CLEANUP_TERMINAL,
     DUE_DELAYED,
     EXPIRE,
     EXTEND_LEASE,
@@ -118,6 +121,7 @@ def claim_call(
     token: str,
     lease_until: float,
     entry_id: str,
+    expired_cleanup_ttl: float = -1.0,
 ) -> RedisScriptCall:
     return RedisScriptCall(
         CLAIM,
@@ -128,6 +132,7 @@ def claim_call(
             backend._queue_key(queue, "expiry"),
             backend._queue_key(queue, "stream"),
             backend._queue_key(queue, "ready"),
+            backend._queue_key(queue, "cleanup:expired"),
         ),
         (
             str(now),
@@ -138,6 +143,7 @@ def claim_call(
             str(lease_until),
             backend._group_name(),
             entry_id,
+            str(expired_cleanup_ttl),
         ),
     )
 
@@ -156,25 +162,34 @@ def finish_call(
     retry_available_at: float | None,
     max_attempts: int | None,
     ack_tombstone_ttl: float,
+    acked_cleanup_ttl: float = -1.0,
+    expired_cleanup_ttl: float = -1.0,
+    dead_lettered_cleanup_ttl: float = -1.0,
 ) -> RedisScriptCall:
     return RedisScriptCall(
         FINISH,
-        tuple(
-            backend._queue_key(queue, kind)
-            if kind != "message"
-            else backend._message_key(queue, message_id)
-            for kind in (
-                "message",
-                "leases",
-                "expiry",
-                "stream",
-                "eq",
-                "stats",
-                "dlq",
-                "ready",
-                "delayed",
-                "retention",
-            )
+        (
+            *(
+                backend._queue_key(queue, kind)
+                if kind != "message"
+                else backend._message_key(queue, message_id)
+                for kind in (
+                    "message",
+                    "leases",
+                    "expiry",
+                    "stream",
+                    "eq",
+                    "stats",
+                    "dlq",
+                    "ready",
+                    "delayed",
+                    "retention",
+                    "cleanup:acked",
+                    "cleanup:expired",
+                    "cleanup:dead_lettered",
+                )
+            ),
+            backend._message_index_key(),
         ),
         (
             action,
@@ -188,6 +203,9 @@ def finish_call(
             str(retry_available_at) if retry_available_at is not None else "0",
             str(max_attempts or 0),
             str(ack_tombstone_ttl),
+            str(acked_cleanup_ttl),
+            str(expired_cleanup_ttl),
+            str(dead_lettered_cleanup_ttl),
         ),
     )
 
@@ -200,6 +218,7 @@ def extend_lease_call(
     delivery_id: str,
     token: str,
     lease_until: float,
+    expired_cleanup_ttl: float = -1.0,
 ) -> RedisScriptCall:
     return RedisScriptCall(
         EXTEND_LEASE,
@@ -209,8 +228,16 @@ def extend_lease_call(
             backend._queue_key(queue, "stream"),
             backend._queue_key(queue, "expiry"),
             backend._queue_key(queue, "eq"),
+            backend._queue_key(queue, "cleanup:expired"),
         ),
-        (delivery_id, token, str(lease_until), message_id, backend._group_name()),
+        (
+            delivery_id,
+            token,
+            str(lease_until),
+            message_id,
+            backend._group_name(),
+            str(expired_cleanup_ttl),
+        ),
     )
 
 
@@ -229,7 +256,12 @@ def pel_recover_call(
 
 
 def due_delayed_call(
-    backend: RedisKeyspace, *, queue: str, message_id: str, now: float
+    backend: RedisKeyspace,
+    *,
+    queue: str,
+    message_id: str,
+    now: float,
+    expired_cleanup_ttl: float = -1.0,
 ) -> RedisScriptCall:
     return RedisScriptCall(
         DUE_DELAYED,
@@ -237,14 +269,27 @@ def due_delayed_call(
             backend._queue_key(queue, kind)
             if kind != "message"
             else backend._message_key(queue, message_id)
-            for kind in ("message", "delayed", "ready", "stream", "eq", "expiry")
+            for kind in (
+                "message",
+                "delayed",
+                "ready",
+                "stream",
+                "eq",
+                "expiry",
+                "cleanup:expired",
+            )
         ),
-        (str(now), message_id),
+        (str(now), message_id, str(expired_cleanup_ttl)),
     )
 
 
 def expire_call(
-    backend: RedisKeyspace, *, queue: str, message_id: str, now: float
+    backend: RedisKeyspace,
+    *,
+    queue: str,
+    message_id: str,
+    now: float,
+    expired_cleanup_ttl: float = -1.0,
 ) -> RedisScriptCall:
     return RedisScriptCall(
         EXPIRE,
@@ -260,14 +305,21 @@ def expire_call(
                 "eq",
                 "ready",
                 "delayed",
+                "cleanup:expired",
             )
         ),
-        (str(now), backend._group_name(), message_id),
+        (str(now), backend._group_name(), message_id, str(expired_cleanup_ttl)),
     )
 
 
 def reclaim_lease_call(
-    backend: RedisKeyspace, *, queue: str, message_id: str, now: float
+    backend: RedisKeyspace,
+    *,
+    queue: str,
+    message_id: str,
+    now: float,
+    expired_cleanup_ttl: float = -1.0,
+    dead_lettered_cleanup_ttl: float = -1.0,
 ) -> RedisScriptCall:
     return RedisScriptCall(
         RECLAIM_LEASE,
@@ -284,9 +336,17 @@ def reclaim_lease_call(
                 "stats",
                 "eq",
                 "ready",
+                "cleanup:expired",
+                "cleanup:dead_lettered",
             )
         ),
-        (str(now), backend._group_name(), message_id),
+        (
+            str(now),
+            backend._group_name(),
+            message_id,
+            str(expired_cleanup_ttl),
+            str(dead_lettered_cleanup_ttl),
+        ),
     )
 
 
@@ -302,6 +362,33 @@ def cleanup_acked_call(
             backend._queue_key(queue, "retention"),
         ),
         (str(now), message_id),
+    )
+
+
+def cleanup_terminal_call(
+    backend: RedisKeyspace,
+    *,
+    queue: str,
+    status: MessageStatus,
+    message_ids: Sequence[str],
+    now: float,
+) -> RedisScriptCall:
+    """Build batched permanent cleanup for due terminal messages of one status."""
+
+    audit_kind = {
+        MessageStatus.DEAD_LETTERED: "dlq",
+        MessageStatus.EXPIRED: "eq",
+    }.get(status)
+    return RedisScriptCall(
+        CLEANUP_TERMINAL,
+        (
+            backend._queue_key(queue, f"cleanup:{status.value}"),
+            backend._queue_key(queue, "retention"),
+            backend._queue_key(queue, audit_kind) if audit_kind is not None else "",
+            backend._message_index_key(),
+            *(backend._message_key(queue, message_id) for message_id in message_ids),
+        ),
+        (str(now), status.value, *message_ids),
     )
 
 
@@ -332,8 +419,8 @@ def replay_dead_letter_call(
             new_dedup_key,
             backend._message_key(target_queue, message_id),
             backend._message_index_key(),
-        )
-        ,
+            backend._queue_key(source_queue, "cleanup:dead_lettered"),
+        ),
         (
             message_id,
             envelope,
@@ -373,8 +460,8 @@ def replay_expired_call(
             new_dedup_key,
             backend._message_key(target_queue, message_id),
             backend._message_index_key(),
-        )
-        ,
+            backend._queue_key(source_queue, "cleanup:expired"),
+        ),
         (
             message_id,
             envelope,
