@@ -645,6 +645,9 @@ class SQLiteAdmin:
                 await cursor.execute(
                     "DELETE FROM queue_controls WHERE queue=?", (queue,)
                 )
+                await cursor.execute(
+                    "DELETE FROM queue_rate_limits WHERE queue=?", (queue,)
+                )
                 await cursor.execute("COMMIT")
             except Exception:
                 await cursor.execute("ROLLBACK")
@@ -794,7 +797,7 @@ class SQLiteAdmin:
                     reuse_dedup=mode == "keep",
                 )
                 await cursor.execute(
-                    "UPDATE messages SET queue=?, envelope=?, status=?, attempt=?, priority=?, consumer_id=NULL, "
+                    "UPDATE messages SET queue=?, envelope=?, status=?, attempt=?, priority=?, rate_limit_key=?, consumer_id=NULL, "
                     "delivery_id=NULL, lease_token=NULL, claimed_at=NULL, lease_until=NULL, "
                     "cleanup_at=NULL, last_action='replayed' WHERE id=?",
                     (
@@ -803,6 +806,7 @@ class SQLiteAdmin:
                         MessageStatus.READY.value,
                         0 if reset_attempt else row["attempt"],
                         replayed.priority,
+                        replayed.rate_limit_key,
                         message_id,
                     ),
                 )
@@ -875,7 +879,7 @@ class SQLiteAdmin:
                     reuse_dedup=mode == "keep",
                 )
                 await cursor.execute(
-                    "UPDATE messages SET queue=?, envelope=?, status=?, expires_at=?, priority=?, consumer_id=NULL, "
+                    "UPDATE messages SET queue=?, envelope=?, status=?, expires_at=?, priority=?, rate_limit_key=?, consumer_id=NULL, "
                     "delivery_id=NULL, lease_token=NULL, claimed_at=NULL, lease_until=NULL, "
                     "cleanup_at=NULL, last_action='replayed' WHERE id=?",
                     (
@@ -884,6 +888,7 @@ class SQLiteAdmin:
                         MessageStatus.READY.value,
                         _timestamp(expires_at) if expires_at else None,
                         message.priority,
+                        message.rate_limit_key,
                         message_id,
                     ),
                 )

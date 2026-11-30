@@ -55,6 +55,7 @@ from ..types import (
     TaskMessage,
     utc_now,
     validate_priority,
+    validate_rate_limit_key,
 )
 from ..worker import Handler, TaskWorker
 from ._time import datetime_from_timestamp as _datetime
@@ -71,6 +72,7 @@ BrokerT = TypeVar("BrokerT", bound="SQLiteBroker")
 logger = logging.getLogger(__name__)
 
 _PRIORITY_UNSET: Any = object()
+_RATE_LIMIT_KEY_UNSET: Any = object()
 
 _SQLITE_SCHEMA_VERSION = str(CURRENT_SQLITE_SCHEMA_VERSION)
 _REQUIRED_SQLITE_INDEXES = frozenset(
@@ -98,6 +100,8 @@ class SQLiteBroker:
         paginated_observation=True,
         stable_pagination_cursors=True,
         message_status_filter=True,
+        rate_limit=True,
+        max_concurrency=True,
     )
 
     def __init__(
@@ -206,7 +210,8 @@ class SQLiteBroker:
                 last_action TEXT, last_reason TEXT, acked_at REAL, retention_until REAL,
                 cleanup_at REAL, workflow_id TEXT, parent_id TEXT,
                 payload_pruned INTEGER NOT NULL DEFAULT 0,
-                priority INTEGER NOT NULL DEFAULT 0
+                priority INTEGER NOT NULL DEFAULT 0,
+                rate_limit_key TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_messages_lease ON messages(status, lease_until);
             CREATE INDEX IF NOT EXISTS idx_messages_expiry ON messages(status, expires_at);
@@ -242,6 +247,13 @@ class SQLiteBroker:
                 queue TEXT PRIMARY KEY,
                 paused INTEGER NOT NULL DEFAULT 0,
                 updated_at REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS queue_rate_limits (
+                queue TEXT NOT NULL,
+                limit_key TEXT NOT NULL,
+                tokens REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                PRIMARY KEY (queue, limit_key)
             );
         """)
         columns = {
@@ -434,6 +446,7 @@ class SQLiteBroker:
                 "payload_schema_name": message.payload_schema_name,
                 "payload_schema_version": message.payload_schema_version,
                 "priority": message.priority,
+                "rate_limit_key": message.rate_limit_key,
             }
         )
 
@@ -471,6 +484,7 @@ class SQLiteBroker:
             payload_schema_name=data.get("payload_schema_name"),
             payload_schema_version=data.get("payload_schema_version"),
             priority=data.get("priority", 0),
+            rate_limit_key=data.get("rate_limit_key"),
         )
 
     async def submit(
@@ -490,6 +504,7 @@ class SQLiteBroker:
         parent_id: str | None = None,
         payload_type: type[Any] | None = None,
         priority: int = _PRIORITY_UNSET,
+        rate_limit_key: str | None = _RATE_LIMIT_KEY_UNSET,
     ) -> SubmitResult:
         """Submit one draft or use the legacy keyword form.
 
@@ -518,6 +533,7 @@ class SQLiteBroker:
                 )
                 or payload is not PAYLOAD_UNSET
                 or priority is not _PRIORITY_UNSET
+                or rate_limit_key is not _RATE_LIMIT_KEY_UNSET
             ):
                 raise ValidationError("提交草稿不能与关键字参数混用")
             if not isinstance(submission, SubmitRequest):
@@ -539,6 +555,9 @@ class SQLiteBroker:
             parent_id=parent_id,
             payload_type=payload_type,
             priority=0 if priority is _PRIORITY_UNSET else priority,
+            rate_limit_key=None
+            if rate_limit_key is _RATE_LIMIT_KEY_UNSET
+            else rate_limit_key,
         )
 
     async def submit_from(self, message: TaskMessage, **overrides: Any) -> SubmitResult:
@@ -564,11 +583,13 @@ class SQLiteBroker:
         payload_schema_name: str | None = None,
         payload_schema_version: str | None = None,
         priority: int = 0,
+        rate_limit_key: str | None = None,
     ) -> tuple[PreparedSubmission, TaskMessage]:
         """校验请求、生成 ID 并序列化；不在此处执行持久化。"""
         self._ensure_open()
         self._validate_queue(queue)
         priority_value = validate_priority(priority)
+        rate_limit_key_value = validate_rate_limit_key(rate_limit_key)
         if (dedup_key is None) != (dedup_scope is None):
             raise ValidationError("dedup_key 与 dedup_scope 必须同时提供")
         config = self._queue_config(queue)
@@ -620,6 +641,7 @@ class SQLiteBroker:
             schema.name if schema else payload_schema_name,
             schema.version if schema else payload_schema_version,
             priority_value,
+            rate_limit_key_value,
         )
         envelope = self._message_json(message)
         if (
@@ -647,6 +669,7 @@ class SQLiteBroker:
             parent_id=message.parent_id,
             max_queue_size=config.max_queue_size,
             priority=priority_value,
+            rate_limit_key=rate_limit_key_value,
         )
         return prepared, message
 

@@ -114,6 +114,27 @@ class RedisObservability:
             include_delivery=False,
         )
 
+    async def rate_limited(
+        self,
+        queue: str,
+        message_id: str,
+        *,
+        consumer_id: str | None = None,
+        reason: str | None = None,
+    ) -> None:
+        """Emit rate_limited metric and event after the Lua deferral commits."""
+
+        await metric(self._broker.metrics, "rate_limited_total", queue=queue)
+        await self._emit_from_hash(
+            queue,
+            message_id,
+            "rate_limited",
+            MessageStatus.DELAYED.value,
+            reason=reason,
+            include_delivery=False,
+            consumer_id=consumer_id,
+        )
+
     async def _emit_from_hash(
         self,
         queue: str,
@@ -125,6 +146,7 @@ class RedisObservability:
         error_type: str | None = None,
         metric_name: str | None = None,
         include_delivery: bool = True,
+        consumer_id: str | None = None,
     ) -> None:
         broker = self._broker
         has_event_subscribers = bool(
@@ -161,7 +183,7 @@ class RedisObservability:
                     fields.get("last_consumer_id") or fields.get("consumer_id") or None
                 )
                 if include_delivery
-                else None,
+                else consumer_id,
                 attempt=int(fields.get("attempt", 0)),
                 reason=reason,
                 error_type=error_type,

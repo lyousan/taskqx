@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from ..capabilities import DedupGuarantee, SubmissionCapabilities
-from ..types import SubmitResult, validate_priority
+from ..types import SubmitResult, validate_priority, validate_rate_limit_key
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,9 +31,11 @@ class PreparedSubmission:
     parent_id: str | None = None
     max_queue_size: int | None = None
     priority: int = 0
+    rate_limit_key: str | None = None
 
     def __post_init__(self) -> None:
         validate_priority(self.priority)
+        validate_rate_limit_key(self.rate_limit_key)
 
 
 def resolve_max_queue_size(

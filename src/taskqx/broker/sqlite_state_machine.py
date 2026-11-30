@@ -6,23 +6,29 @@ The Broker owns connection lifecycle; this object owns delivery transitions.
 from __future__ import annotations
 
 import logging
+import math
 import traceback
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 
 import aiosqlite
 
+from ..config import RateLimitConfig
 from ..errors import LeaseLostError, ValidationError
 from ..observability import event, metric, queue_wait_seconds
 from ..types import CancelResult, FinishOutcome, MessageStatus
 from ._time import datetime_from_timestamp as _datetime
 from ._time import timestamp as _timestamp
 from .sqlite_components import SQLiteDelivery
+from .sqlite_maintenance import MaintenanceEvent
 
 if TYPE_CHECKING:
     from .sqlite import SQLiteBroker, _MaintenanceEvent
 
 logger = logging.getLogger(__name__)
+_MAX_CONCURRENCY_DEFER_SECONDS = 0.02
+_MAX_DEFER_SCAN_STEPS = 256
+_MAX_SKIPPED_RATE_KEYS = 500
 
 
 class SQLiteStateMachine:
@@ -37,6 +43,11 @@ class SQLiteStateMachine:
         broker = self._broker
         await broker.start()
         now = broker._now()
+        now_ts = _timestamp(now)
+        now_us = round(now_ts * 1_000_000)
+        config = broker._queue_config(queue)
+        max_concurrency = config.max_concurrency
+        rate_limit = config.rate_limit
         maintenance_events: list[_MaintenanceEvent] = []
         cleaned_counts: dict[str, int] = {}
         updated: aiosqlite.Row | None = None
@@ -60,39 +71,21 @@ class SQLiteStateMachine:
                         (queue,),
                     )
                 ).fetchone()
-                if paused_row is not None and int(paused_row[0]) == 1:
-                    row = None
-                else:
-                    row = await (
-                        await cursor.execute(
-                            "SELECT * FROM messages WHERE queue=? AND status=? ORDER BY priority DESC, created_at ASC, id ASC LIMIT 1",
-                            (queue, MessageStatus.READY.value),
+                if paused_row is None or int(paused_row[0]) != 1:
+                    updated, delivery_id, token, lease_until = (
+                        await self._claim_ready_row(
+                            cursor,
+                            queue=queue,
+                            consumer_id=consumer_id,
+                            lease_seconds=lease_seconds,
+                            now=now,
+                            now_us=now_us,
+                            max_concurrency=max_concurrency,
+                            rate_limit=rate_limit,
+                            maintenance_events=maintenance_events,
                         )
-                    ).fetchone()
-                if row is None:
-                    await cursor.execute("COMMIT")
-                else:
-                    delivery_id, token = broker._id_factory(), broker._id_factory()
-                    lease_until = now + timedelta(seconds=lease_seconds)
-                    await cursor.execute(
-                        "UPDATE messages SET status=?, attempt=attempt+1, consumer_id=?, delivery_id=?, "
-                        "lease_token=?, claimed_at=?, lease_until=?, last_action=NULL WHERE id=?",
-                        (
-                            MessageStatus.LEASED.value,
-                            consumer_id,
-                            delivery_id,
-                            token,
-                            _timestamp(now),
-                            _timestamp(lease_until),
-                            row["id"],
-                        ),
                     )
-                    updated = await (
-                        await cursor.execute(
-                            "SELECT * FROM messages WHERE id=?", (row["id"],)
-                        )
-                    ).fetchone()
-                    await cursor.execute("COMMIT")
+                await cursor.execute("COMMIT")
             except Exception:
                 await cursor.execute("ROLLBACK")
                 raise
@@ -137,6 +130,206 @@ class SQLiteStateMachine:
             serializer_version=broker._serializer.version,
         )
         return delivery
+
+    async def _claim_ready_row(
+        self,
+        cursor: aiosqlite.Cursor,
+        *,
+        queue: str,
+        consumer_id: str,
+        lease_seconds: float,
+        now: datetime,
+        now_us: int,
+        max_concurrency: int | None,
+        rate_limit: RateLimitConfig | None,
+        maintenance_events: list[_MaintenanceEvent],
+    ) -> tuple[aiosqlite.Row | None, str, str, datetime]:
+        broker = self._broker
+        throttled_keys: set[str] = set()
+        queue_throttled = False
+        for step in range(_MAX_DEFER_SCAN_STEPS + _MAX_SKIPPED_RATE_KEYS):
+            if step < _MAX_DEFER_SCAN_STEPS:
+                row = await (
+                    await cursor.execute(
+                        "SELECT * FROM messages WHERE queue=? AND status=? "
+                        "ORDER BY priority DESC, created_at ASC, id ASC LIMIT 1",
+                        (queue, MessageStatus.READY.value),
+                    )
+                ).fetchone()
+            else:
+                if len(throttled_keys) >= _MAX_SKIPPED_RATE_KEYS:
+                    return None, "", "", now
+                row = await self._select_unthrottled_ready_row(
+                    cursor,
+                    queue=queue,
+                    queue_throttled=queue_throttled,
+                    throttled_keys=throttled_keys,
+                )
+            if row is None:
+                return None, "", "", now
+            if max_concurrency is not None:
+                leased_row = await (
+                    await cursor.execute(
+                        "SELECT COUNT(*) FROM messages WHERE queue=? AND status=?",
+                        (queue, MessageStatus.LEASED.value),
+                    )
+                ).fetchone()
+                assert leased_row is not None
+                if int(leased_row[0]) >= max_concurrency:
+                    defer_us = max(1, round(_MAX_CONCURRENCY_DEFER_SECONDS * 1_000_000))
+                    await self._defer_throttled_row(
+                        cursor,
+                        row,
+                        consumer_id=consumer_id,
+                        available_at=(now_us + defer_us) / 1_000_000.0,
+                        reason="max_concurrency",
+                        maintenance_events=maintenance_events,
+                    )
+                    return None, "", "", now
+            if rate_limit is not None:
+                raw_rkey = row["rate_limit_key"]
+                defer_at = await self._consume_rate_limit_token(
+                    cursor,
+                    queue=queue,
+                    raw_rkey=raw_rkey,
+                    now_us=now_us,
+                    rate_limit=rate_limit,
+                )
+                if defer_at is not None:
+                    await self._defer_throttled_row(
+                        cursor,
+                        row,
+                        consumer_id=consumer_id,
+                        available_at=defer_at,
+                        reason="rate_limit",
+                        maintenance_events=maintenance_events,
+                    )
+                    if raw_rkey:
+                        throttled_keys.add(str(raw_rkey))
+                    else:
+                        queue_throttled = True
+                    continue
+            delivery_id, token = broker._id_factory(), broker._id_factory()
+            lease_until = now + timedelta(seconds=lease_seconds)
+            await cursor.execute(
+                "UPDATE messages SET status=?, attempt=attempt+1, consumer_id=?, delivery_id=?, "
+                "lease_token=?, claimed_at=?, lease_until=?, last_action=NULL WHERE id=?",
+                (
+                    MessageStatus.LEASED.value,
+                    consumer_id,
+                    delivery_id,
+                    token,
+                    _timestamp(now),
+                    _timestamp(lease_until),
+                    row["id"],
+                ),
+            )
+            updated = await (
+                await cursor.execute("SELECT * FROM messages WHERE id=?", (row["id"],))
+            ).fetchone()
+            return updated, delivery_id, token, lease_until
+        return None, "", "", now
+
+    @staticmethod
+    async def _consume_rate_limit_token(
+        cursor: aiosqlite.Cursor,
+        *,
+        queue: str,
+        raw_rkey: str | None,
+        now_us: int,
+        rate_limit: RateLimitConfig,
+    ) -> float | None:
+        """Consume 1 token if available, or return the deferred ``available_at`` epoch."""
+        bucket_key = f"k:{raw_rkey}" if raw_rkey else "__queue__"
+        rl_row = await (
+            await cursor.execute(
+                "SELECT tokens, updated_at FROM queue_rate_limits WHERE queue=? AND limit_key=?",
+                (queue, bucket_key),
+            )
+        ).fetchone()
+        if rl_row is None:
+            tokens = float(rate_limit.burst)
+            elapsed_us = 0
+        else:
+            tokens = float(rl_row["tokens"])
+            elapsed_us = max(
+                0, now_us - round(float(rl_row["updated_at"]) * 1_000_000)
+            )
+        refilled = min(
+            float(rate_limit.burst),
+            tokens + (elapsed_us / 1_000_000.0) * rate_limit.rate_per_second,
+        )
+        if refilled < 1.0 - 1e-12:
+            raw_wait = (1.0 - refilled) / rate_limit.rate_per_second
+            wait_us = max(1, math.ceil(raw_wait * 1_000_000.0 - 1e-9))
+            return (now_us + wait_us) / 1_000_000.0
+        remaining = max(0.0, refilled - 1.0)
+        await cursor.execute(
+            "INSERT INTO queue_rate_limits(queue, limit_key, tokens, updated_at) "
+            "VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(queue, limit_key) DO UPDATE SET "
+            "tokens=excluded.tokens, updated_at=excluded.updated_at",
+            (queue, bucket_key, remaining, now_us / 1_000_000.0),
+        )
+        return None
+
+    @staticmethod
+    async def _select_unthrottled_ready_row(
+        cursor: aiosqlite.Cursor,
+        *,
+        queue: str,
+        queue_throttled: bool,
+        throttled_keys: set[str],
+    ) -> aiosqlite.Row | None:
+        clauses = ["queue=?", "status=?"]
+        params: list[object] = [queue, MessageStatus.READY.value]
+        if queue_throttled:
+            clauses.append("rate_limit_key IS NOT NULL")
+        if throttled_keys:
+            placeholders = ", ".join("?" for _ in throttled_keys)
+            if queue_throttled:
+                clauses.append(f"rate_limit_key NOT IN ({placeholders})")
+            else:
+                clauses.append(
+                    f"(rate_limit_key IS NULL OR rate_limit_key NOT IN ({placeholders}))"
+                )
+            params.extend(sorted(throttled_keys))
+        sql = (
+            f"SELECT * FROM messages WHERE {' AND '.join(clauses)} "
+            "ORDER BY priority DESC, created_at ASC, id ASC LIMIT 1"
+        )
+        return await (await cursor.execute(sql, params)).fetchone()
+
+    @staticmethod
+    async def _defer_throttled_row(
+        cursor: aiosqlite.Cursor,
+        row: aiosqlite.Row,
+        *,
+        consumer_id: str,
+        available_at: float,
+        reason: str,
+        maintenance_events: list[_MaintenanceEvent],
+    ) -> None:
+        await cursor.execute(
+            "UPDATE messages SET status=?, available_at=?, last_action='rate_limited', "
+            "last_reason=? WHERE id=?",
+            (MessageStatus.DELAYED.value, available_at, reason, row["id"]),
+        )
+        maintenance_events.append(
+            MaintenanceEvent(
+                "rate_limited",
+                MessageStatus.DELAYED.value,
+                row["envelope"],
+                row["serializer_name"],
+                row["serializer_version"],
+                None,
+                consumer_id,
+                row["attempt"],
+                reason,
+                None,
+                "rate_limited_total",
+            )
+        )
 
     async def extend(self, delivery: SQLiteDelivery, seconds: float | None) -> datetime:
         broker = self._broker

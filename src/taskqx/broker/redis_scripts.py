@@ -40,7 +40,7 @@ BATCH_SUBMIT = """
 local count = tonumber(ARGV[1]); local output = {}
 local seen_dedup = {}; local base_backlog = {}; local added_backlog = {}
 for index = 0, count - 1 do
-  local key = index * 10; local arg = 2 + index * 18
+  local key = index * 10; local arg = 2 + index * 19
   local duplicate = false
   if ARGV[arg] ~= '' then
     if seen_dedup[KEYS[key + 1]] or redis.call('GET', KEYS[key + 1]) then
@@ -67,7 +67,7 @@ for index = 0, count - 1 do
   end
 end
 for index = 0, count - 1 do
-  local key = index * 10; local arg = 2 + index * 18
+  local key = index * 10; local arg = 2 + index * 19
   local duplicate = false
   if ARGV[arg] ~= '' then
     local old = redis.call('GET', KEYS[key + 1])
@@ -87,7 +87,7 @@ for index = 0, count - 1 do
       redis.call('ZADD', KEYS[key + 7], ARGV[arg + 11], ARGV[arg + 1])
       redis.call('ZADD', KEYS[key + 9], 0, prio_member)
     end
-    redis.call('HSET', KEYS[key + 2], 'envelope', ARGV[arg + 3], 'queue', ARGV[arg + 4], 'status', ARGV[arg + 5], 'entry_id', entry, 'attempt', '0', 'max_attempts', ARGV[arg + 6], 'created_at', ARGV[arg + 7], 'expires_at', ARGV[arg + 8], 'serializer_name', ARGV[arg + 9], 'serializer_version', ARGV[arg + 10], 'available_at', ARGV[arg + 12], 'workflow_id', ARGV[arg + 13], 'parent_id', ARGV[arg + 14], 'priority', ARGV[arg + 16], 'priority_member', prio_member)
+    redis.call('HSET', KEYS[key + 2], 'envelope', ARGV[arg + 3], 'queue', ARGV[arg + 4], 'status', ARGV[arg + 5], 'entry_id', entry, 'attempt', '0', 'max_attempts', ARGV[arg + 6], 'created_at', ARGV[arg + 7], 'expires_at', ARGV[arg + 8], 'serializer_name', ARGV[arg + 9], 'serializer_version', ARGV[arg + 10], 'available_at', ARGV[arg + 12], 'workflow_id', ARGV[arg + 13], 'parent_id', ARGV[arg + 14], 'priority', ARGV[arg + 16], 'priority_member', prio_member, 'rate_limit_key', ARGV[arg + 18])
     if ARGV[arg + 5] == 'delayed' then redis.call('ZADD', KEYS[key + 8], ARGV[arg + 12], ARGV[arg + 1]) end
     if ARGV[arg + 5] == 'expired' then redis.call('HSET', KEYS[key + 2], 'expired_at', ARGV[arg + 7], 'status_at_expiry', 'ready', 'last_delivery_id', ''); redis.call('LPUSH', KEYS[key + 5], ARGV[arg + 1]) end
     if (ARGV[arg + 5] == 'ready' or ARGV[arg + 5] == 'delayed') and ARGV[arg + 8] ~= '0' then redis.call('ZADD', KEYS[key + 4], ARGV[arg + 8], ARGV[arg + 1]) end
@@ -225,12 +225,85 @@ if expires > 0 and expires <= tonumber(ARGV[1]) then
   return {-1, '', ''}
 end
 local target_entry = redis.call('HGET', KEYS[1], 'entry_id')
+local throttled_reason = ''
+local defer_until_str = ''
+local bucket_key = ''
+local new_tokens_str = ''
+local max_conc = tonumber(ARGV[11] or '0')
+local rps = tonumber(ARGV[12] or '0')
+local burst = tonumber(ARGV[13] or '0')
+if (max_conc and max_conc > 0) or (rps and rps > 0 and burst and burst > 0) then
+  local t = redis.call('TIME')
+  local t_sec = tonumber(t[1])
+  local t_usec = tonumber(t[2])
+  local wait_us = 0
+  if max_conc and max_conc > 0 and redis.call('ZCARD', KEYS[2]) >= max_conc then
+    throttled_reason = 'max_concurrency'
+    local defer_s = tonumber(ARGV[14] or '0.02') or 0.02
+    wait_us = math.max(1, math.ceil(defer_s * 1000000 - 1e-9))
+  elseif rps and rps > 0 and burst and burst > 0 then
+    local rkey = redis.call('HGET', KEYS[1], 'rate_limit_key')
+    if rkey and rkey ~= '' then
+      bucket_key = 'k:' .. rkey
+    else
+      bucket_key = '__queue__'
+    end
+    local raw_bucket = redis.call('HGET', KEYS[12], bucket_key)
+    local tokens = burst
+    local elapsed = 0
+    if raw_bucket and raw_bucket ~= '' then
+      local p1 = string.find(raw_bucket, ':', 1, true)
+      local p2 = p1 and string.find(raw_bucket, ':', p1 + 1, true)
+      if p1 and p2 then
+        tokens = tonumber(string.sub(raw_bucket, 1, p1 - 1)) or burst
+        local prev_sec = tonumber(string.sub(raw_bucket, p1 + 1, p2 - 1)) or t_sec
+        local prev_usec = tonumber(string.sub(raw_bucket, p2 + 1)) or t_usec
+        elapsed = (t_sec - prev_sec) + (t_usec - prev_usec) / 1000000
+        if elapsed < 0 then elapsed = 0 end
+      end
+    end
+    local refilled = math.min(burst, tokens + elapsed * rps)
+    if refilled < 1.0 - 1e-12 then
+      throttled_reason = 'rate_limit'
+      local raw_wait = (1.0 - refilled) / rps
+      wait_us = math.max(1, math.ceil(raw_wait * 1000000 - 1e-9))
+    else
+      local remaining = math.max(0.0, refilled - 1.0)
+      new_tokens_str = string.format('%.17g:%s:%s', remaining, t[1], t[2])
+    end
+  end
+  if throttled_reason ~= '' then
+    local total_us = t_usec + wait_us
+    local add_sec = math.floor(total_us / 1000000)
+    local rem_usec = total_us - add_sec * 1000000
+    defer_until_str = string.format('%.0f.%06.0f', t_sec + add_sec, rem_usec)
+    redis.call('XACK', KEYS[5], ARGV[7], ARGV[8]); redis.call('XDEL', KEYS[5], ARGV[8])
+    if ARGV[2] ~= ARGV[10] and target_entry and target_entry ~= '' then
+      redis.call('XACK', KEYS[5], ARGV[7], target_entry); redis.call('XDEL', KEYS[5], target_entry)
+    end
+    redis.call('ZREM', KEYS[6], ARGV[2])
+    if prio_member and prio_member ~= '' then redis.call('ZREM', KEYS[10], prio_member) end
+    if top_member ~= '' and top_id == ARGV[2] then redis.call('ZREM', KEYS[10], top_member) end
+    redis.call('ZADD', KEYS[11], defer_until_str, ARGV[2])
+    redis.call('HSET', KEYS[1], 'status', 'delayed', 'entry_id', '', 'available_at', defer_until_str, 'last_action', 'rate_limited', 'last_reason', throttled_reason)
+    if ARGV[2] ~= ARGV[10] then
+      local next_entry = requeue_trigger()
+      local new_top = next_top(KEYS[10])
+      return {-4, next_entry, new_top, throttled_reason, ARGV[2]}
+    end
+    local new_top = next_top(KEYS[10])
+    return {-4, '', new_top, throttled_reason, ARGV[2]}
+  end
+end
 redis.call('XACK', KEYS[5], ARGV[7], ARGV[8]); redis.call('XDEL', KEYS[5], ARGV[8])
 if ARGV[2] ~= ARGV[10] then
   if target_entry and target_entry ~= '' then
     redis.call('XACK', KEYS[5], ARGV[7], target_entry); redis.call('XDEL', KEYS[5], target_entry)
   end
   requeue_trigger()
+end
+if new_tokens_str ~= '' then
+  redis.call('HSET', KEYS[12], bucket_key, new_tokens_str)
 end
 local attempt = redis.call('HINCRBY', KEYS[1], 'attempt', 1)
 redis.call('HSET', KEYS[1], 'status', 'leased', 'consumer_id', ARGV[3], 'delivery_id', ARGV[4], 'lease_token', ARGV[5], 'claimed_at', ARGV[1], 'lease_until', ARGV[6], 'last_action', '', 'entry_id', '')
@@ -581,7 +654,7 @@ end
 return cleaned
 """
 
-# Single submit: ten keys; arguments mirror RedisSubmissionStore.submit.
+# Single submit: ten keys, nineteen args; arguments mirror RedisSubmissionStore.submit.
 SUBMIT = f"""
 if ARGV[1] ~= '' then local old = redis.call('GET', KEYS[1]); if old then return {{0, old, redis.call('PTTL', KEYS[1])}} end end
 local max_q = tonumber(ARGV[16] or '0')
@@ -593,7 +666,7 @@ if ARGV[1] ~= '' then redis.call('SET', KEYS[1], ARGV[2], 'PX', ARGV[3]) end
 {_lua_make_priority_member("KEYS[10]", "ARGV[18]", "ARGV[2]")}
 local entry = ''
 if ARGV[6] == 'ready' then entry = redis.call('XADD', KEYS[3], '*', 'message_id', ARGV[2], 'envelope', ARGV[4]); redis.call('ZADD', KEYS[7], ARGV[12], ARGV[2]); redis.call('ZADD', KEYS[9], 0, prio_member) end
-redis.call('HSET', KEYS[2], 'envelope', ARGV[4], 'queue', ARGV[5], 'status', ARGV[6], 'entry_id', entry, 'attempt', '0', 'max_attempts', ARGV[7], 'created_at', ARGV[8], 'expires_at', ARGV[9], 'available_at', ARGV[13], 'serializer_name', ARGV[10], 'serializer_version', ARGV[11], 'workflow_id', ARGV[14], 'parent_id', ARGV[15], 'priority', ARGV[17], 'priority_member', prio_member)
+redis.call('HSET', KEYS[2], 'envelope', ARGV[4], 'queue', ARGV[5], 'status', ARGV[6], 'entry_id', entry, 'attempt', '0', 'max_attempts', ARGV[7], 'created_at', ARGV[8], 'expires_at', ARGV[9], 'available_at', ARGV[13], 'serializer_name', ARGV[10], 'serializer_version', ARGV[11], 'workflow_id', ARGV[14], 'parent_id', ARGV[15], 'priority', ARGV[17], 'priority_member', prio_member, 'rate_limit_key', ARGV[19])
 if ARGV[6] == 'delayed' then redis.call('ZADD', KEYS[8], ARGV[13], ARGV[2]) end
 if ARGV[6] == 'expired' then redis.call('HSET', KEYS[2], 'expired_at', ARGV[8], 'status_at_expiry', 'ready', 'last_delivery_id', ''); redis.call('LPUSH', KEYS[5], ARGV[2]) end
 if (ARGV[6] == 'ready' or ARGV[6] == 'delayed') and ARGV[9] ~= '0' then redis.call('ZADD', KEYS[4], ARGV[9], ARGV[2]) end

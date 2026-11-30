@@ -75,6 +75,7 @@ from ..types import (
     TaskMessage,
     utc_now,
     validate_priority,
+    validate_rate_limit_key,
 )
 from ..worker import Handler, TaskWorker
 from ._time import datetime_from_timestamp as _datetime
@@ -95,6 +96,7 @@ from .redis_state_machine import RedisStateMachine
 
 logger = logging.getLogger(__name__)
 _PRIORITY_UNSET: Any = object()
+_RATE_LIMIT_KEY_UNSET: Any = object()
 
 _MESSAGE_SUMMARY_FIELDS = (
     "queue",
@@ -140,6 +142,8 @@ class RedisBroker:
         paginated_observation=True,
         stable_pagination_cursors=False,
         message_status_filter=True,
+        rate_limit=True,
+        max_concurrency=True,
     )
 
     def __init__(
@@ -754,6 +758,7 @@ class RedisBroker:
                 "payload_schema_name": message.payload_schema_name,
                 "payload_schema_version": message.payload_schema_version,
                 "priority": message.priority,
+                "rate_limit_key": message.rate_limit_key,
             }
         )
         return base64.b64encode(raw).decode("ascii")
@@ -792,6 +797,7 @@ class RedisBroker:
             value.get("payload_schema_name"),
             value.get("payload_schema_version"),
             value.get("priority", 0),
+            value.get("rate_limit_key"),
         )
 
     async def submit(
@@ -811,6 +817,7 @@ class RedisBroker:
         parent_id: str | None = None,
         payload_type: type[Any] | None = None,
         priority: int = _PRIORITY_UNSET,
+        rate_limit_key: str | None = _RATE_LIMIT_KEY_UNSET,
     ) -> SubmitResult:
         """Submit one draft or use the legacy keyword form.
 
@@ -839,6 +846,7 @@ class RedisBroker:
                 )
                 or payload is not PAYLOAD_UNSET
                 or priority is not _PRIORITY_UNSET
+                or rate_limit_key is not _RATE_LIMIT_KEY_UNSET
             ):
                 raise ValidationError("提交草稿不能与关键字参数混用")
             if not isinstance(submission, SubmitRequest):
@@ -860,6 +868,9 @@ class RedisBroker:
             parent_id=parent_id,
             payload_type=payload_type,
             priority=0 if priority is _PRIORITY_UNSET else priority,
+            rate_limit_key=None
+            if rate_limit_key is _RATE_LIMIT_KEY_UNSET
+            else rate_limit_key,
         )
 
     async def submit_from(self, message: TaskMessage, **overrides: Any) -> SubmitResult:
@@ -885,11 +896,13 @@ class RedisBroker:
         payload_schema_name: str | None = None,
         payload_schema_version: str | None = None,
         priority: int = 0,
+        rate_limit_key: str | None = None,
     ) -> tuple[PreparedSubmission, TaskMessage]:
         """校验请求、生成 ID 并序列化；不在此处触碰 Redis 状态。"""
         self._ensure_open()
         self._validate_queue(queue)
         priority_value = validate_priority(priority)
+        rate_limit_key_value = validate_rate_limit_key(rate_limit_key)
         self._submission_store_for(queue)
         if (dedup_key is None) != (dedup_scope is None):
             raise ValidationError("dedup_key 与 dedup_scope 必须同时提供")
@@ -935,6 +948,7 @@ class RedisBroker:
             schema.name if schema else payload_schema_name,
             schema.version if schema else payload_schema_version,
             priority_value,
+            rate_limit_key_value,
         )
         envelope = self._encode(message)
         if (
@@ -969,6 +983,7 @@ class RedisBroker:
             parent_id=message.parent_id,
             max_queue_size=config.max_queue_size,
             priority=priority_value,
+            rate_limit_key=rate_limit_key_value,
         )
         return prepared, message
 
@@ -1266,6 +1281,18 @@ class RedisBroker:
         fields: Mapping[Any, Any],
     ) -> RedisDelivery | None:
         return await self._state_machine.claim_entry(
+            queue, consumer_id, lease_seconds, entry_id, fields
+        )
+
+    async def _claim_entry_outcome(
+        self,
+        queue: str,
+        consumer_id: str,
+        lease_seconds: float,
+        entry_id: str,
+        fields: Mapping[Any, Any],
+    ) -> tuple[RedisDelivery | None, str | None, str]:
+        return await self._state_machine.claim_entry_outcome(
             queue, consumer_id, lease_seconds, entry_id, fields
         )
 

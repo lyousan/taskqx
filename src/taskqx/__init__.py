@@ -11,7 +11,7 @@ from .broker import (
     SQLiteSubmissionStore,
 )
 from .capabilities import BackendCapabilities, DedupGuarantee, SubmissionCapabilities
-from .config import AutoCleanupConfig, QueueConfig
+from .config import AutoCleanupConfig, QueueConfig, RateLimitConfig
 from .consistency import (
     ConsistencyIssue,
     ConsistencyReport,
@@ -125,6 +125,7 @@ __all__ = [
     "QueueConfig",
     "QueueFullError",
     "QueueStats",
+    "RateLimitConfig",
     "RedisBroker",
     "RedisStringDedupSubmissionStore",
     "RedisSubmissionStore",

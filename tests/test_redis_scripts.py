@@ -230,12 +230,13 @@ def test_submission_call_layouts_match_lua_keys_and_argv() -> None:
         "0",
         "0",
         priority_sort_key(0, submission.created_at),
+        "",
     )
     batch = batch_submit_call(backend, [submission, _submission("m2")], ["dedup", ""])
     assert batch.script == BATCH_SUBMIT
     assert len(batch.keys) == 20 and batch.keys[:10] == single.keys
-    assert batch.args[:19] == ("2", *single.args)
-    assert batch.args[19] == "" and batch.args[20] == "m2"
+    assert batch.args[:20] == ("2", *single.args)
+    assert batch.args[20] == "" and batch.args[21] == "m2"
 
 
 def test_delivery_and_maintenance_call_layouts_match_lua() -> None:
@@ -265,6 +266,8 @@ def test_delivery_and_maintenance_call_layouts_match_lua() -> None:
         "ns:queue:jobs:meta",
         "ns:queue:jobs:message:m0",
         "ns:queue:jobs:priority",
+        "ns:queue:jobs:delayed",
+        "ns:queue:jobs:ratelimit",
     )
     assert claim.args == (
         "10",
@@ -277,6 +280,10 @@ def test_delivery_and_maintenance_call_layouts_match_lua() -> None:
         "1-0",
         "60.0",
         "m0",
+        "0",
+        "0",
+        "0",
+        "0.02",
     )
     finish = finish_call(
         backend,
@@ -444,9 +451,9 @@ def test_replay_call_layouts_preserve_dedup_key_positions() -> None:
     assert len(eq.args) == 9
 
 
-def test_batch_submit_script_keeps_ten_keys_and_eighteen_args_per_item() -> None:
+def test_batch_submit_script_keeps_ten_keys_and_nineteen_args_per_item() -> None:
     assert "index * 10" in BATCH_SUBMIT
-    assert "index * 18" in BATCH_SUBMIT
+    assert "index * 19" in BATCH_SUBMIT
     assert "return output" in BATCH_SUBMIT
 
 
@@ -761,6 +768,9 @@ def test_every_cluster_single_queue_script_call_maps_all_keys_to_one_slot(
             entry_id="1-0",
             expired_cleanup_ttl=60.0,
             trigger_message_id="m0",
+            max_concurrency=4,
+            rate_per_second=10.0,
+            burst=2,
         ),
         finish_call(
             backend,

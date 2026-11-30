@@ -122,6 +122,30 @@ class AutoCleanupConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class RateLimitConfig:
+    """队列级令牌桶速率限制策略。"""
+
+    rate_per_second: float
+    burst: int
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.rate_per_second, bool)
+            or not isinstance(self.rate_per_second, (int, float))
+            or not math.isfinite(float(self.rate_per_second))
+            or float(self.rate_per_second) <= 0
+        ):
+            raise ValidationError("RateLimitConfig.rate_per_second 必须为正有限数值")
+        if (
+            isinstance(self.burst, bool)
+            or not isinstance(self.burst, int)
+            or self.burst < 1
+        ):
+            raise ValidationError("RateLimitConfig.burst 必须为正整数")
+        object.__setattr__(self, "rate_per_second", float(self.rate_per_second))
+
+
+@dataclass(frozen=True, slots=True)
 class QueueConfig:
     """一个队列的默认策略。
 
@@ -142,6 +166,8 @@ class QueueConfig:
     max_queue_size: int | None = None
     inline_maintenance: bool | None = None
     inline_maintenance_interval: timedelta | float | None = None
+    rate_limit: RateLimitConfig | None = None
+    max_concurrency: int | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -194,3 +220,13 @@ class QueueConfig:
             "QueueConfig.inline_maintenance_interval",
             allow_zero=True,
         )
+        if self.rate_limit is not None and not isinstance(
+            self.rate_limit, RateLimitConfig
+        ):
+            raise ValidationError("QueueConfig.rate_limit 必须是 RateLimitConfig 或 None")
+        if self.max_concurrency is not None and (
+            isinstance(self.max_concurrency, bool)
+            or not isinstance(self.max_concurrency, int)
+            or self.max_concurrency <= 0
+        ):
+            raise ValidationError("QueueConfig.max_concurrency 必须为正整数")

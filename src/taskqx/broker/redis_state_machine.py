@@ -54,16 +54,23 @@ class RedisStateMachine:
             await broker._maintenance.run(queue, inline=True)
         if await broker.is_queue_paused(queue):
             return None
-        received = await broker._xreadgroup_with_group(
-            queue, consumer_id, count=1, block=None
-        )
-        if not received:
+        for _ in range(256):
+            received = await broker._xreadgroup_with_group(
+                queue, consumer_id, count=1, block=None
+            )
+            if not received:
+                return None
+            _, entries = received[0]
+            entry_id, fields = entries[0]
+            delivery, throttled_reason, next_top = await self.claim_entry_outcome(
+                queue, consumer_id, lease_seconds, _as_text(entry_id), fields
+            )
+            if delivery is not None:
+                return delivery
+            if throttled_reason == "rate_limit" and next_top:
+                continue
             return None
-        _, entries = received[0]
-        entry_id, fields = entries[0]
-        return await self.claim_entry(
-            queue, consumer_id, lease_seconds, _as_text(entry_id), fields
-        )
+        return None
 
     async def claim_entry(
         self,
@@ -73,8 +80,24 @@ class RedisStateMachine:
         entry_id: str,
         fields: Mapping[Any, Any],
     ) -> RedisDelivery | None:
+        delivery, _, _ = await self.claim_entry_outcome(
+            queue, consumer_id, lease_seconds, entry_id, fields
+        )
+        return delivery
+
+    async def claim_entry_outcome(
+        self,
+        queue: str,
+        consumer_id: str,
+        lease_seconds: float,
+        entry_id: str,
+        fields: Mapping[Any, Any],
+    ) -> tuple[RedisDelivery | None, str | None, str]:
         broker = self._broker
         broker._ensure_open()
+        config = broker._queue_config(queue)
+        max_concurrency = config.max_concurrency
+        rate_limit = config.rate_limit
         trigger_message_id = _as_text(
             fields.get("message_id", fields.get(b"message_id"))
         )
@@ -86,6 +109,9 @@ class RedisStateMachine:
         token = ""
         lease_until: datetime
         expired_ids: list[str] = []
+        rate_limited_events: list[tuple[str, str]] = []
+        last_throttled_reason: str | None = None
+        last_next_top = ""
         async with self._claim_lock(queue):
             zrange = getattr(broker._redis, "zrange", None)
             if callable(zrange):
@@ -114,16 +140,32 @@ class RedisStateMachine:
                             queue, MessageStatus.EXPIRED
                         ),
                         trigger_message_id=trigger_message_id,
+                        max_concurrency=max_concurrency,
+                        rate_per_second=(
+                            rate_limit.rate_per_second
+                            if rate_limit is not None
+                            else None
+                        ),
+                        burst=rate_limit.burst if rate_limit is not None else None,
                     ),
                 )
                 if isinstance(raw_result, (list, tuple)):
                     status = int(raw_result[0])
                     next_entry = _as_text(raw_result[1]) if len(raw_result) > 1 else ""
                     next_top = _as_text(raw_result[2]) if len(raw_result) > 2 else ""
+                    throttled_reason = (
+                        _as_text(raw_result[3]) if len(raw_result) > 3 else ""
+                    )
+                    throttled_id = (
+                        _as_text(raw_result[4]) if len(raw_result) > 4 else target_id
+                    )
                 else:
                     status = int(raw_result)
                     next_entry = ""
                     next_top = ""
+                    throttled_reason = ""
+                    throttled_id = target_id
+                last_next_top = next_top
                 if status == -1:
                     expired_ids.append(target_id)
                     if next_entry:
@@ -139,6 +181,17 @@ class RedisStateMachine:
                         continue
                     status = -3
                     break
+                if status == -4:
+                    reason = throttled_reason or "rate_limit"
+                    last_throttled_reason = reason
+                    rate_limited_events.append((throttled_id or target_id, reason))
+                    if reason == "max_concurrency":
+                        break
+                    if next_entry:
+                        current_entry_id = next_entry
+                        target_id = next_top or trigger_message_id
+                        continue
+                    break
                 break
             else:
                 status = 0
@@ -151,8 +204,15 @@ class RedisStateMachine:
                 reason="expired_during_claim",
                 metric_name="expired_total",
             )
+        for throttled_id, reason in rate_limited_events:
+            await broker._observability.rate_limited(
+                queue,
+                throttled_id,
+                consumer_id=consumer_id,
+                reason=reason,
+            )
         if status <= 0:
-            return None
+            return None, last_throttled_reason, last_next_top
         msg_fields = await broker._redis.hgetall(broker._message_key(queue, target_id))
         delivery = RedisDelivery(
             broker,
@@ -169,7 +229,7 @@ class RedisStateMachine:
             lease_until,
         )
         await broker._observability.claimed(delivery)
-        return delivery
+        return delivery, None, last_next_top
 
     async def finish(
         self,

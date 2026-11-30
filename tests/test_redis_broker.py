@@ -19,6 +19,7 @@ from taskqx import (
     JsonSerializer,
     LeaseLostError,
     QueueConfig,
+    RateLimitConfig,
     RedisBroker,
     RedisStringDedupSubmissionStore,
     RedisSubmissionStore,
@@ -2028,6 +2029,58 @@ async def test_redis_priority_delete_queue_and_keyspace_migration(
         assert not await broker._redis.exists(prio_key)
     finally:
         await cluster_broker.close()
+        leftover = [
+            key
+            async for key in broker._redis.scan_iter(
+                match=f"{{{broker._namespace}:queue:*}}:*"
+            )
+        ]
+        if leftover:
+            await broker._redis.unlink(*leftover)
+
+
+@pytest.mark.asyncio
+async def test_redis_rate_limit_keyspace_migration_and_delete_queue_cleanup(
+    broker: RedisBroker,
+) -> None:
+    rl_broker = RedisBroker(
+        broker._redis,
+        namespace=broker._namespace,
+        pending_recovery_seconds=0.0,
+        queues={"jobs": QueueConfig(rate_limit=RateLimitConfig(rate_per_second=0.5, burst=1))},
+    )
+    try:
+        await rl_broker.submit(queue="jobs", payload={"n": 1}, rate_limit_key="tenant")
+        d1 = await asyncio.wait_for(rl_broker.consumer("jobs").__anext__(), timeout=2.0)
+        await d1.ack()
+        v2_rl_key = rl_broker._queue_key("jobs", "ratelimit")
+        assert await broker._redis.hlen(v2_rl_key) == 1
+
+        report = await rl_broker.migrate_keyspace(dry_run=False, target_version="3")
+        assert v2_rl_key in report.migrated_keys and not report.conflicts
+
+        cluster_rl = RedisBroker(
+            broker._redis,
+            namespace=broker._namespace,
+            cluster_mode=True,
+            pending_recovery_seconds=0.0,
+            queues={
+                "jobs": QueueConfig(rate_limit=RateLimitConfig(rate_per_second=0.5, burst=1))
+            },
+        )
+        try:
+            v3_rl_key = cluster_rl._queue_key("jobs", "ratelimit")
+            assert await broker._redis.hlen(v3_rl_key) == 1
+            assert not await broker._redis.exists(v2_rl_key)
+            # Preserved bucket prevents immediate claim on same key after migration.
+            await cluster_rl.submit(queue="jobs", payload={"n": 2}, rate_limit_key="tenant")
+            assert await cluster_rl._claim("jobs", "c1", 10.0) is None
+            await cluster_rl.admin.delete_queue("jobs")
+            assert not await broker._redis.exists(v3_rl_key)
+        finally:
+            await cluster_rl.close()
+    finally:
+        await rl_broker.close()
         leftover = [
             key
             async for key in broker._redis.scan_iter(

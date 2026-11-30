@@ -35,6 +35,8 @@ class BackendCapabilities:
     cross_queue_atomic_batch: bool = True
     cross_queue_replay: bool = True
     global_dedup: bool = True
+    rate_limit: bool = False
+    max_concurrency: bool = False
 
 
 @dataclass(frozen=True, slots=True)
