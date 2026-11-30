@@ -294,4 +294,3 @@ async def test_worker_in_flight_gauge_balanced_across_normal_error_timeout_lease
     )
     # Ensure HandlerTimeoutError import used cleanly for type reference.
     assert issubclass(HandlerTimeoutError, RetryableError)
-
