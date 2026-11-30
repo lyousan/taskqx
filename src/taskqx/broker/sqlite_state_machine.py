@@ -54,12 +54,21 @@ class SQLiteStateMachine:
                 ) = await broker._maintenance.maintain_detail(
                     cursor, now, queue, inline=True
                 )
-                row = await (
+                paused_row = await (
                     await cursor.execute(
-                        "SELECT * FROM messages WHERE queue=? AND status=? ORDER BY created_at, id LIMIT 1",
-                        (queue, MessageStatus.READY.value),
+                        "SELECT paused FROM queue_controls WHERE queue=?",
+                        (queue,),
                     )
                 ).fetchone()
+                if paused_row is not None and int(paused_row[0]) == 1:
+                    row = None
+                else:
+                    row = await (
+                        await cursor.execute(
+                            "SELECT * FROM messages WHERE queue=? AND status=? ORDER BY created_at, id LIMIT 1",
+                            (queue, MessageStatus.READY.value),
+                        )
+                    ).fetchone()
                 if row is None:
                     await cursor.execute("COMMIT")
                 else:

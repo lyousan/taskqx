@@ -29,6 +29,22 @@ class PreparedSubmission:
     available_at_ms: int | None = None
     workflow_id: str | None = None
     parent_id: str | None = None
+    max_queue_size: int | None = None
+
+
+def resolve_max_queue_size(
+    broker: object, submission: PreparedSubmission
+) -> int | None:
+    """Resolve effective ``max_queue_size`` from prepared draft or broker config."""
+
+    if submission.max_queue_size is not None:
+        return submission.max_queue_size
+    queue_config_fn = getattr(broker, "_queue_config", None)
+    if callable(queue_config_fn):
+        limit = getattr(queue_config_fn(submission.queue), "max_queue_size", None)
+        if isinstance(limit, int) and not isinstance(limit, bool):
+            return limit
+    return None
 
 
 class CallbackSubmissionStore:

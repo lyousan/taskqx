@@ -659,6 +659,7 @@ class RedisAdmin:
                 "cleanup:cancelled",
                 "serializers",
                 "dedup-index",
+                "meta",
             )
         ]
         keys = [
@@ -688,6 +689,18 @@ class RedisAdmin:
                     *ids[start : start + chunk_size],
                 )
         return len(message_ids)
+
+    async def pause_queue(self, queue: str) -> None:
+        """持久化暂停指定队列消费。"""
+        await self._broker.pause_queue(queue)
+
+    async def resume_queue(self, queue: str) -> None:
+        """恢复已暂停队列的消费。"""
+        await self._broker.resume_queue(queue)
+
+    async def is_queue_paused(self, queue: str) -> bool:
+        """查询队列当前是否处于暂停状态。"""
+        return await self._broker.is_queue_paused(queue)
 
     async def _scan_queue_message_ids(
         self, queue: str, *, chunk_size: int

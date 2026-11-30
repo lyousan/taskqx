@@ -39,6 +39,7 @@ from .redis_scripts import (
     RECLAIM_LEASE_BATCH,
     REPLAY_DEAD_LETTER,
     REPLAY_EXPIRED,
+    SET_QUEUE_PAUSED,
     SUBMIT,
 )
 
@@ -152,9 +153,13 @@ class RedisKeyspace(Protocol):
 
 
 def submit_call(
-    backend: RedisKeyspace, submission: PreparedSubmission, dedup_key: str
+    backend: RedisKeyspace,
+    submission: PreparedSubmission,
+    dedup_key: str,
+    *,
+    max_queue_size: int | None = None,
 ) -> RedisScriptCall:
-    """Build the single-message submit call (eight keys, fifteen args)."""
+    """Build the single-message submit call (eight keys, sixteen args)."""
     expires_at = (
         submission.expires_at_ms / 1000 if submission.expires_at_ms is not None else 0
     )
@@ -178,6 +183,9 @@ def submit_call(
     )
     if cluster_mode:
         _ensure_same_cluster_slot(keys, context="SUBMIT")
+    effective_max_queue_size = (
+        submission.max_queue_size if max_queue_size is None else max_queue_size
+    )
     return RedisScriptCall(
         SUBMIT,
         keys,
@@ -201,22 +209,36 @@ def submit_call(
             ),
             submission.workflow_id or "",
             submission.parent_id or "",
+            str(effective_max_queue_size or 0),
         ),
     )
 
 
 def batch_submit_call(
-    backend: RedisKeyspace, submissions: list[PreparedSubmission], dedup_keys: list[str]
+    backend: RedisKeyspace,
+    submissions: list[PreparedSubmission],
+    dedup_keys: list[str],
+    *,
+    max_queue_sizes: Sequence[int | None] | None = None,
 ) -> RedisScriptCall:
-    """Build one atomic batch-submit call (eight keys / fifteen args each)."""
+    """Build one atomic batch-submit call (eight keys / sixteen args each)."""
     if _is_cluster_mode(backend) and len({s.queue for s in submissions}) > 1:
         raise UnsupportedCapabilityError(
             "Cluster 模式下 BATCH_SUBMIT 不支持跨队列原子提交"
         )
     keys: list[str] = []
     args: list[str] = [str(len(submissions))]
-    for submission, dedup_key in zip(submissions, dedup_keys, strict=True):
-        call = submit_call(backend, submission, dedup_key)
+    resolved_limits = (
+        max_queue_sizes
+        if max_queue_sizes is not None
+        else [submission.max_queue_size for submission in submissions]
+    )
+    for submission, dedup_key, limit in zip(
+        submissions, dedup_keys, resolved_limits, strict=True
+    ):
+        call = submit_call(
+            backend, submission, dedup_key, max_queue_size=limit
+        )
         keys.extend(call.keys)
         args.extend(call.args)
     return RedisScriptCall(BATCH_SUBMIT, tuple(keys), tuple(args))
@@ -245,6 +267,7 @@ def claim_call(
             backend._queue_key(queue, "stream"),
             backend._queue_key(queue, "ready"),
             backend._queue_key(queue, "cleanup:expired"),
+            backend._queue_key(queue, "meta"),
         ),
         (
             str(now),
@@ -822,4 +845,20 @@ def delete_audit_batch_call(
         DELETE_AUDIT_BATCH,
         keys,
         (status.value, *message_ids),
+    )
+
+
+def set_queue_paused_call(
+    backend: RedisKeyspace,
+    *,
+    queue: str,
+    paused: bool,
+    updated_at: float,
+) -> RedisScriptCall:
+    """Build atomic queue pause/resume update on the queue-scoped meta hash."""
+
+    return RedisScriptCall(
+        SET_QUEUE_PAUSED,
+        (backend._queue_key(queue, "meta"),),
+        ("1" if paused else "0", str(updated_at)),
     )

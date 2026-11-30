@@ -39,7 +39,7 @@ from ..health import (
 )
 from ..middleware import AroundHandleInterceptor, Middleware
 from ..naming import validate_persistent_name
-from ..observability import EventSink, MetricsSink, metric
+from ..observability import EventSink, MetricsSink, metric, queue_event
 from ..pagination import decode_cursor, encode_cursor, validate_page_limit
 from ..payloads import PAYLOAD_UNSET, normalize_payload, reconstruct_payload
 from ..retry import RetryPolicy
@@ -80,7 +80,7 @@ from ._time import datetime_from_timestamp as _datetime
 from ._time import new_id as _new_id
 from ._time import timestamp as _timestamp
 from .redis_admin import RedisAdmin
-from .redis_calls import is_nogroup_error
+from .redis_calls import is_nogroup_error, set_queue_paused_call
 from .redis_components import RedisConsumer, RedisDelivery, _RedisQueueReader
 from .redis_maintenance import RedisMaintenance
 from .redis_migration import migrate_redis_keyspace
@@ -951,6 +951,7 @@ class RedisBroker:
             int(_timestamp(available_at) * 1000) if available_at else None,
             workflow_id=message.workflow_id,
             parent_id=message.parent_id,
+            max_queue_size=config.max_queue_size,
         )
         return prepared, message
 
@@ -1313,9 +1314,56 @@ class RedisBroker:
         """原子撤销处于 READY 或 DELAYED 状态的消息，绝不干扰在途或终态消息。"""
         return await self._state_machine.cancel_message(message_id, reason=reason)
 
-    async def inspect(self, queue: str) -> QueueStats:
-        """读取队列实时计数与累计计数。"""
-        await self.maintain(queue)
+    async def _is_queue_paused(self, queue: str) -> bool:
+        hget = getattr(self._redis, "hget", None)
+        if not callable(hget):
+            return False
+        value = await hget(self._queue_key(queue, "meta"), "paused")
+        return value is not None and _as_text(value) == "1"
+
+    async def _set_queue_paused(self, queue: str, *, paused: bool) -> bool:
+        self._ensure_open()
+        self._validate_queue(queue)
+        now = await self._now()
+        changed = await set_queue_paused_call(
+            self,
+            queue=queue,
+            paused=paused,
+            updated_at=_timestamp(now),
+        ).execute(self._redis)
+        return int(changed) == 1
+
+    async def pause_queue(self, queue: str) -> None:
+        """持久化暂停指定队列消费；已投递与新提交不受影响。"""
+        if await self._set_queue_paused(queue, paused=True):
+            await queue_event(
+                self.middleware,
+                "queue_paused",
+                queue,
+                status="paused",
+                backend="redis",
+                event_sink=self.event_sink,
+            )
+
+    async def resume_queue(self, queue: str) -> None:
+        """恢复已暂停队列的消费，使待处理消息立即继续被领取。"""
+        if await self._set_queue_paused(queue, paused=False):
+            await queue_event(
+                self.middleware,
+                "queue_resumed",
+                queue,
+                status="active",
+                backend="redis",
+                event_sink=self.event_sink,
+            )
+
+    async def is_queue_paused(self, queue: str) -> bool:
+        """读取持久化队列暂停状态。"""
+        self._ensure_open()
+        self._validate_queue(queue)
+        return await self._is_queue_paused(queue)
+
+    async def _read_queue_stats(self, queue: str) -> QueueStats:
         stats = await self._redis.hgetall(self._queue_key(queue, "stats"))
         (
             ready,
@@ -1324,6 +1372,7 @@ class RedisBroker:
             first_ready,
             dead_letters,
             expired,
+            paused,
         ) = await asyncio.gather(
             self._redis.zcard(self._queue_key(queue, "ready")),
             self._redis.zcard(self._queue_key(queue, "leases")),
@@ -1331,11 +1380,9 @@ class RedisBroker:
             self._redis.zrange(self._queue_key(queue, "ready"), 0, 0, withscores=True),
             self._redis.llen(self._queue_key(queue, "dlq")),
             self._redis.llen(self._queue_key(queue, "eq")),
+            self._is_queue_paused(queue),
         )
         earliest = _datetime(float(first_ready[0][1])) if first_ready else None
-        await metric(self.metrics, "queue_ready", float(ready), queue=queue)
-        await metric(self.metrics, "queue_leased", float(leased), queue=queue)
-        await metric(self.metrics, "queue_delayed", float(delayed), queue=queue)
         return QueueStats(
             queue,
             int(ready),
@@ -1349,43 +1396,23 @@ class RedisBroker:
             int(stats.get("reclaimed_total", 0)),
             int(stats.get("dead_lettered_total", 0)),
             int(delayed),
+            paused=paused,
         )
+
+    async def inspect(self, queue: str) -> QueueStats:
+        """读取队列实时计数与累计计数。"""
+        await self.maintain(queue)
+        result = await self._read_queue_stats(queue)
+        await metric(self.metrics, "queue_ready", float(result.ready), queue=queue)
+        await metric(self.metrics, "queue_leased", float(result.leased), queue=queue)
+        await metric(self.metrics, "queue_delayed", float(result.delayed), queue=queue)
+        return result
 
     async def observe_queue(self, queue: str) -> QueueStats:
         """Read a queue snapshot without maintenance or metrics emission."""
 
         self._validate_queue(queue)
-        stats = await self._redis.hgetall(self._queue_key(queue, "stats"))
-        (
-            ready,
-            leased,
-            delayed,
-            first_ready,
-            dead_letters,
-            expired,
-        ) = await asyncio.gather(
-            self._redis.zcard(self._queue_key(queue, "ready")),
-            self._redis.zcard(self._queue_key(queue, "leases")),
-            self._redis.zcard(self._queue_key(queue, "delayed")),
-            self._redis.zrange(self._queue_key(queue, "ready"), 0, 0, withscores=True),
-            self._redis.llen(self._queue_key(queue, "dlq")),
-            self._redis.llen(self._queue_key(queue, "eq")),
-        )
-        earliest = _datetime(float(first_ready[0][1])) if first_ready else None
-        return QueueStats(
-            queue,
-            int(ready),
-            int(leased),
-            int(dead_letters),
-            int(expired),
-            earliest,
-            int(stats.get("submitted_total", 0)),
-            int(stats.get("acked_total", 0)),
-            int(stats.get("retried_total", 0)),
-            int(stats.get("reclaimed_total", 0)),
-            int(stats.get("dead_lettered_total", 0)),
-            int(delayed),
-        )
+        return await self._read_queue_stats(queue)
 
     async def inspect_message(self, message_id: str) -> TaskMessage | None:
         """按稳定 message ID 查询原始业务消息，不改变其状态。"""

@@ -642,11 +642,26 @@ class SQLiteAdmin:
                 await cursor.execute(
                     "DELETE FROM queue_counters WHERE queue=?", (queue,)
                 )
+                await cursor.execute(
+                    "DELETE FROM queue_controls WHERE queue=?", (queue,)
+                )
                 await cursor.execute("COMMIT")
             except Exception:
                 await cursor.execute("ROLLBACK")
                 raise
         return int(row[0])
+
+    async def pause_queue(self, queue: str) -> None:
+        """持久化暂停指定队列消费。"""
+        await self._broker.pause_queue(queue)
+
+    async def resume_queue(self, queue: str) -> None:
+        """恢复已暂停队列的消费。"""
+        await self._broker.resume_queue(queue)
+
+    async def is_queue_paused(self, queue: str) -> bool:
+        """查询队列当前是否处于暂停状态。"""
+        return await self._broker.is_queue_paused(queue)
 
     def _replay_dedup(
         self,

@@ -27,7 +27,7 @@ from ..health import (
 )
 from ..middleware import AroundHandleInterceptor, Middleware
 from ..naming import validate_persistent_name
-from ..observability import EventSink, MetricsSink, metric
+from ..observability import EventSink, MetricsSink, metric, queue_event
 from ..pagination import decode_cursor, encode_cursor, validate_page_limit
 from ..payloads import PAYLOAD_UNSET, normalize_payload, reconstruct_payload
 from ..retry import RetryPolicy
@@ -233,6 +233,11 @@ class SQLiteBroker:
                 last_tick_at REAL NOT NULL,
                 duration_seconds REAL NOT NULL,
                 processed_count INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS queue_controls (
+                queue TEXT PRIMARY KEY,
+                paused INTEGER NOT NULL DEFAULT 0,
+                updated_at REAL NOT NULL
             );
         """)
         columns = {
@@ -628,6 +633,7 @@ class SQLiteBroker:
             int(_timestamp(available_at) * 1000) if available_at else None,
             workflow_id=message.workflow_id,
             parent_id=message.parent_id,
+            max_queue_size=config.max_queue_size,
         )
         return prepared, message
 
@@ -933,6 +939,86 @@ class SQLiteBroker:
 
         return await self._state_machine.cancel_message(message_id, reason=reason)
 
+    async def _set_queue_paused(self, queue: str, *, paused: bool) -> bool:
+        self._ensure_open()
+        self._validate_queue(queue)
+        await self.start()
+        now = self._now()
+        target = 1 if paused else 0
+        async with self._lock:
+            assert self._connection is not None
+            cursor = await self._connection.cursor()
+            await cursor.execute("BEGIN IMMEDIATE")
+            try:
+                row = await (
+                    await cursor.execute(
+                        "SELECT paused FROM queue_controls WHERE queue=?",
+                        (queue,),
+                    )
+                ).fetchone()
+                was_paused = row is not None and int(row[0]) == 1
+                await cursor.execute(
+                    "INSERT INTO queue_controls(queue, paused, updated_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(queue) DO UPDATE SET paused=excluded.paused, updated_at=excluded.updated_at",
+                    (queue, target, _timestamp(now)),
+                )
+                await cursor.execute("COMMIT")
+            except Exception:
+                await cursor.execute("ROLLBACK")
+                raise
+        return was_paused != paused
+
+    async def pause_queue(self, queue: str) -> None:
+        """持久化暂停指定队列；不再领取新消息，已投递与新提交不受影响。"""
+        if await self._set_queue_paused(queue, paused=True):
+            await queue_event(
+                self.middleware,
+                "queue_paused",
+                queue,
+                status="paused",
+                backend="sqlite",
+                event_sink=self.event_sink,
+            )
+
+    async def resume_queue(self, queue: str) -> None:
+        """恢复已暂停的队列，使待处理消息立即重新可被消费。"""
+        if await self._set_queue_paused(queue, paused=False):
+            await queue_event(
+                self.middleware,
+                "queue_resumed",
+                queue,
+                status="active",
+                backend="sqlite",
+                event_sink=self.event_sink,
+            )
+
+    async def is_queue_paused(self, queue: str) -> bool:
+        """读取持久化队列暂停状态。"""
+        self._ensure_open()
+        self._validate_queue(queue)
+        await self.start()
+        async with self._lock:
+            assert self._connection is not None
+            return await self._is_queue_paused_in_connection(self._connection, queue)
+
+    async def _is_queue_paused_in_connection(
+        self, connection: aiosqlite.Connection, queue: str
+    ) -> bool:
+        table_row = await (
+            await connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='queue_controls'"
+            )
+        ).fetchone()
+        if table_row is None:
+            return False
+        row = await (
+            await connection.execute(
+                "SELECT paused FROM queue_controls WHERE queue=?",
+                (queue,),
+            )
+        ).fetchone()
+        return row is not None and int(row[0]) == 1
+
     async def _finish(
         self,
         delivery: SQLiteDelivery,
@@ -997,10 +1083,11 @@ class SQLiteBroker:
             )
         ).fetchone()
         assert dead_row is not None and expired_row is not None
-        ready, leased, delayed = (
+        ready, leased, delayed, paused = (
             await count(MessageStatus.READY),
             await count(MessageStatus.LEASED),
             await count(MessageStatus.DELAYED),
+            await self._is_queue_paused_in_connection(connection, queue),
         )
         return QueueStats(
             queue,
@@ -1015,6 +1102,7 @@ class SQLiteBroker:
             values["reclaimed_total"],
             values["dead_lettered_total"],
             delayed,
+            paused=paused,
         )
 
     async def inspect(self, queue: str) -> QueueStats:

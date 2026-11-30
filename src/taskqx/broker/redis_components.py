@@ -24,6 +24,23 @@ def _as_text(value: Any) -> str:
     return value.decode() if isinstance(value, bytes) else str(value)
 
 
+async def _wait_event_or_timeout(event: asyncio.Event, timeout: float) -> bool:
+    """Wait until ``event`` is set or ``timeout`` elapses without ``wait_for``."""
+    if event.is_set():
+        return True
+    if timeout <= 0:
+        return False
+    wait_task = asyncio.create_task(event.wait())
+    try:
+        done, _ = await asyncio.wait(
+            {wait_task}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+        )
+        return bool(done)
+    finally:
+        if not wait_task.done():
+            wait_task.cancel()
+
+
 class RedisDelivery:
     """Redis lease token 保护的一次投递上下文。"""
 
@@ -217,6 +234,10 @@ class _RedisQueueReader:
                 self._broker._ensure_open()
                 if self._broker._maintenance.should_run_inline_maintenance(self.queue):
                     await self._broker._maintenance.run(self.queue, inline=True)
+                if await self._broker.is_queue_paused(self.queue):
+                    pause_sleep = max(self._poll_interval, 0.01)
+                    await _wait_event_or_timeout(self._closed_event, pause_sleep)
+                    continue
                 waiting = self._live_waiter_count()
                 if waiting == 0:
                     continue
@@ -257,10 +278,7 @@ class _RedisQueueReader:
                 if self._poll_interval > 0:
                     sleep_s = min(self._poll_interval, expected_s - elapsed)
                     if sleep_s > 0:
-                        with contextlib.suppress(asyncio.TimeoutError):
-                            await asyncio.wait_for(
-                                self._closed_event.wait(), timeout=sleep_s
-                            )
+                        await _wait_event_or_timeout(self._closed_event, sleep_s)
                 else:
                     await asyncio.sleep(0)
 
@@ -323,21 +341,33 @@ class RedisConsumer:
                 if delivery is not None:
                     return delivery
                 continue
-            delivery = await self._broker._claim(
-                self.queue, self.consumer_id, self.options.lease_seconds
+            # Isolate single-shot _claim in its own task so Python 3.10's
+            # asyncio.wait_for inside redis-py cannot swallow outer cancellation.
+            claim_task = asyncio.create_task(
+                self._broker._claim(
+                    self.queue, self.consumer_id, self.options.lease_seconds
+                )
             )
+            try:
+                await asyncio.wait({claim_task})
+            except asyncio.CancelledError:
+                if not claim_task.done():
+                    claim_task.cancel()
+                    with contextlib.suppress(BaseException):
+                        await claim_task
+                elif not claim_task.cancelled():
+                    _ = claim_task.exception()
+                raise
+            delivery = claim_task.result()
             if delivery is not None:
                 return delivery
             if self._closed:
                 break
             if self.options.poll_interval > 0:
-                try:
-                    await asyncio.wait_for(
-                        self._closed_event.wait(), timeout=self.options.poll_interval
-                    )
+                if await _wait_event_or_timeout(
+                    self._closed_event, self.options.poll_interval
+                ):
                     break
-                except asyncio.TimeoutError:
-                    pass
             else:
                 await asyncio.sleep(0)
         raise StopAsyncIteration

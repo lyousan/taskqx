@@ -83,11 +83,13 @@ class _CommandCountingProxy:
         self._record("hgetall")
         return await self._client.hgetall(*args, **kwargs)
 
+    async def hget(self, *args: Any, **kwargs: Any) -> Any:
+        self._record("hget")
+        return await self._client.hget(*args, **kwargs)
+
     async def hdel(self, *args: Any, **kwargs: Any) -> Any:
         self._record("hdel")
         return await self._client.hdel(*args, **kwargs)
-        self._record("eval")
-        return await self._client.eval(*args, **kwargs)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._client, name)
@@ -817,5 +819,91 @@ async def test_redis_cluster_mode_concurrent_worker_uses_shared_reader_and_group
                 keys = [key async for key in cleanup.scan_iter(match=pattern)]
                 if keys:
                     await cleanup.unlink(*keys)
+        finally:
+            await cleanup.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.redis
+async def test_shared_reader_respects_paused_queue_before_and_during_blocking_read() -> None:
+    redis_async = pytest.importorskip("redis.asyncio")
+    namespace = f"taskqx-hotpath-paused-{uuid4()}"
+    raw = redis_async.Redis.from_url("redis://127.0.0.1:6379/2", decode_responses=True)
+    proxy = _CommandCountingProxy(raw)
+    broker = RedisBroker(
+        proxy,
+        namespace=namespace,
+        pending_recovery_seconds=0.0,
+        inline_maintenance=False,
+        blocking_read_timeout=timedelta(seconds=5),
+    )
+    await broker.start()
+    try:
+        # Case 1: Queue paused before TaskWorker starts must neither dispatch nor spin XREADGROUP.
+        await broker.pause_queue("paused-q")
+        await broker.submit_many(
+            [SubmitRequest(queue="paused-q", payload={"idx": 0}), SubmitRequest(queue="paused-q", payload={"idx": 1})]
+        )
+
+        seen: list[int] = []
+        batch1_done = asyncio.Event()
+        batch2_done = asyncio.Event()
+
+        async def handler(msg: TaskMessage) -> None:
+            idx = int(msg.payload["idx"])
+            seen.append(idx)
+            if sorted(seen[:2]) == [0, 1] and len(seen) >= 2:
+                batch1_done.set()
+            if idx == 2:
+                batch2_done.set()
+
+        proxy.reset_counts()
+        worker = broker.worker(
+            "paused-q",
+            handler,
+            concurrency=4,
+            options=ConsumerOptions(poll_interval=0.02),
+        )
+        await worker.start()
+        try:
+            await asyncio.sleep(0.08)
+            assert seen == []
+            assert proxy.counts.get("xreadgroup", 0) == 0
+            assert 1 <= proxy.counts.get("hget", 0) <= 8
+
+            # Resuming drains buffered entries promptly.
+            await broker.resume_queue("paused-q")
+            await asyncio.wait_for(batch1_done.wait(), timeout=2.0)
+            assert sorted(seen) == [0, 1]
+
+            # Case 2: Pause while shared reader is idle/blocked in XREADGROUP BLOCK 5000,
+            # then submit idx=2 so XREADGROUP wakes up mid-block; CLAIM must return -2,
+            # preserve the message, and enter paused wait without spinning.
+            await asyncio.sleep(0.03)
+            await broker.pause_queue("paused-q")
+            await broker.submit(queue="paused-q", payload={"idx": 2})
+            await asyncio.sleep(0.06)
+            assert len(seen) == 2 and 2 not in seen
+
+            proxy.reset_counts()
+            await asyncio.sleep(0.08)
+            assert proxy.counts.get("xreadgroup", 0) == 0
+            assert 1 <= proxy.counts.get("hget", 0) <= 8
+
+            await broker.resume_queue("paused-q")
+            await asyncio.wait_for(batch2_done.wait(), timeout=2.0)
+            assert sorted(seen) == [0, 1, 2]
+        finally:
+            await asyncio.wait_for(worker.close(), timeout=1.0)
+        assert (await broker.check_consistency("paused-q")).consistent
+    finally:
+        await broker.close()
+        cleanup = redis_async.Redis.from_url(
+            "redis://127.0.0.1:6379/2", decode_responses=True
+        )
+        try:
+            keys = [key async for key in cleanup.scan_iter(match=f"{namespace}:*")]
+            if keys:
+                await cleanup.unlink(*keys)
         finally:
             await cleanup.aclose()

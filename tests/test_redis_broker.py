@@ -1845,3 +1845,33 @@ async def test_redis_cancelled_and_cleanup_cancelled_consistency_repair(
 
     await ttl_broker.repair_consistency("jobs", dry_run=False)
     assert (await ttl_broker.check_consistency("jobs")).consistent
+
+
+@pytest.mark.asyncio
+async def test_redis_claim_lua_guards_against_concurrent_pause_race(
+    broker: RedisBroker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    submitted = await broker.submit(queue="jobs", payload={"race": True})
+    original_xreadgroup = broker._redis.xreadgroup
+
+    async def pause_after_xreadgroup(*args: object, **kwargs: object) -> object:
+        result = await original_xreadgroup(*args, **kwargs)
+        await broker.pause_queue("jobs")
+        return result
+
+    monkeypatch.setattr(broker._redis, "xreadgroup", pause_after_xreadgroup)
+    assert await broker._claim("jobs", "consumer-1", 30.0) is None
+    monkeypatch.setattr(broker._redis, "xreadgroup", original_xreadgroup)
+
+    assert (await broker.check_consistency("jobs")).consistent
+    msg_fields = await broker._redis.hgetall(
+        broker._message_key("jobs", submitted.message_id)
+    )
+    assert msg_fields["status"] == "ready"
+    assert msg_fields["attempt"] == "0"
+
+    await broker.resume_queue("jobs")
+    delivery = await broker.consumer("jobs").__anext__()
+    assert delivery.message.id == submitted.message_id
+    assert delivery.attempt == 1
+    assert await delivery.ack() is FinishOutcome.ACKED

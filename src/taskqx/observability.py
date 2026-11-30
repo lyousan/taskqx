@@ -219,10 +219,43 @@ async def event(
         serializer_name=serializer_name,
         serializer_version=serializer_version,
     )
+    await _publish_event(middleware, item, event_sink=event_sink)
+
+
+async def queue_event(
+    middleware: Middleware,
+    name: str,
+    queue: str,
+    *,
+    status: str | None = None,
+    reason: str | None = None,
+    backend: str | None = None,
+    event_sink: EventSink | None = None,
+) -> None:
+    """Publish a queue-level lifecycle event to Middleware and EventSink."""
+
+    item = TaskqxEvent(
+        event_name=name,
+        timestamp=utc_now(),
+        queue=queue,
+        message_id="",
+        status=status,
+        reason=reason,
+        backend=backend,
+    )
+    await _publish_event(middleware, item, event_sink=event_sink)
+
+
+async def _publish_event(
+    middleware: Middleware,
+    item: TaskqxEvent,
+    *,
+    event_sink: EventSink | None = None,
+) -> None:
     await middleware.emit(
         "event",
         BrokerEvent(
-            name,
+            item.event_name,
             item.timestamp,
             item.queue,
             item.message_id,
@@ -241,4 +274,6 @@ async def event(
         try:
             await event_sink.emit(item)
         except Exception:
-            logger.exception("taskqx event sink failed", extra={"event": name})
+            logger.exception(
+                "taskqx event sink failed", extra={"event": item.event_name}
+            )
