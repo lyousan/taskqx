@@ -119,3 +119,34 @@ async def test_sqlite_migration_failure_rolls_back_and_can_resume() -> None:
             )
         ).fetchone()
         assert version is not None and version[0] == "2"
+
+
+@pytest.mark.asyncio
+async def test_sqlite_cancelled_consistency_and_repair() -> None:
+    from datetime import timedelta
+
+    async with SQLiteBroker() as broker:
+        submitted = await broker.submit(
+            queue="jobs", payload={"c": 1}, delay=timedelta(seconds=10)
+        )
+        assert (await broker.cancel_message(submitted.message_id, reason="abort")).cancelled
+        assert (await broker.check_consistency("jobs")).consistent
+
+        assert broker._connection is not None
+        await broker._connection.execute(
+            "UPDATE messages SET available_at=123.0, delivery_id='stale-d', lease_until=456.0 WHERE id=?",
+            (submitted.message_id,),
+        )
+        await broker._connection.commit()
+
+        report = await broker.check_consistency("jobs")
+        assert not report.consistent
+        assert ("cancelled_with_active_state", submitted.message_id) in {
+            (issue.name, issue.message_id) for issue in report.issues
+        }
+        proposed = await broker.repair_consistency("jobs")
+        assert proposed.dry_run
+        assert not (await broker.check_consistency("jobs")).consistent
+        applied = await broker.repair_consistency("jobs", dry_run=False)
+        assert not applied.dry_run
+        assert (await broker.check_consistency("jobs")).consistent

@@ -19,6 +19,7 @@ from ..types import MessageStatus
 from ._time import timestamp as _timestamp
 from .redis_scripts import (
     BATCH_SUBMIT,
+    CANCEL_MESSAGE,
     CLAIM,
     CLEANUP_ACKED,
     CLEANUP_ACKED_BATCH,
@@ -664,5 +665,36 @@ def replay_expired_call(
             "1" if keep else "0",
             str(replacement_ttl),
             target_queue,
+        ),
+    )
+
+
+def cancel_message_call(
+    backend: RedisKeyspace,
+    *,
+    queue: str,
+    message_id: str,
+    now: float,
+    reason: str = "",
+    cancelled_cleanup_ttl: float = -1.0,
+) -> RedisScriptCall:
+    """Build atomic cancel transition for one READY or DELAYED message."""
+
+    return RedisScriptCall(
+        CANCEL_MESSAGE,
+        (
+            backend._message_key(queue, message_id),
+            backend._queue_key(queue, "stream"),
+            backend._queue_key(queue, "ready"),
+            backend._queue_key(queue, "delayed"),
+            backend._queue_key(queue, "expiry"),
+            backend._queue_key(queue, "cleanup:cancelled"),
+        ),
+        (
+            message_id,
+            backend._group_name(),
+            str(now),
+            reason,
+            str(cancelled_cleanup_ttl),
         ),
     )

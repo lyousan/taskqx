@@ -5,6 +5,7 @@ The Broker owns connection lifecycle; this object owns delivery transitions.
 
 from __future__ import annotations
 
+import logging
 import traceback
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
@@ -13,13 +14,15 @@ import aiosqlite
 
 from ..errors import LeaseLostError, ValidationError
 from ..observability import event, metric
-from ..types import FinishOutcome, MessageStatus
+from ..types import CancelResult, FinishOutcome, MessageStatus
 from ._time import datetime_from_timestamp as _datetime
 from ._time import timestamp as _timestamp
 from .sqlite_components import SQLiteDelivery
 
 if TYPE_CHECKING:
     from .sqlite import SQLiteBroker, _MaintenanceEvent
+
+logger = logging.getLogger(__name__)
 
 
 class SQLiteStateMachine:
@@ -421,4 +424,84 @@ class SQLiteStateMachine:
         await cursor.execute(
             "UPDATE messages SET status=?, last_delivery_id=delivery_id, last_consumer_id=consumer_id, consumer_id=NULL, delivery_id=NULL, lease_token=NULL, claimed_at=NULL, lease_until=NULL, last_action='expired', cleanup_at=? WHERE id=?",
             (MessageStatus.EXPIRED.value, cleanup_at, message_id),
+        )
+
+    async def cancel_message(
+        self, message_id: str, *, reason: str | None = None
+    ) -> CancelResult:
+        broker = self._broker
+        broker._ensure_open()
+        if not isinstance(message_id, str):
+            raise ValidationError("message_id 必须是字符串")
+        if reason is not None and not isinstance(reason, str):
+            raise ValidationError("reason 必须是字符串或 None")
+        if not message_id:
+            return CancelResult(message_id, False, None)
+        await broker.start()
+        now = broker._now()
+        async with broker._lock:
+            assert broker._connection is not None
+            cursor = await broker._connection.cursor()
+            await cursor.execute("BEGIN IMMEDIATE")
+            try:
+                row = await (
+                    await cursor.execute(
+                        "SELECT id, queue, status, attempt, envelope, serializer_name, serializer_version "
+                        "FROM messages WHERE id=?",
+                        (message_id,),
+                    )
+                ).fetchone()
+                if row is None:
+                    await cursor.execute("COMMIT")
+                    return CancelResult(message_id, False, None)
+                current_status = MessageStatus(row["status"])
+                if current_status not in (
+                    MessageStatus.READY,
+                    MessageStatus.DELAYED,
+                ):
+                    await cursor.execute("COMMIT")
+                    return CancelResult(message_id, False, current_status)
+                cancelled_ttl = broker._auto_cleanup(row["queue"]).ttl_for(
+                    MessageStatus.CANCELLED
+                )
+                cleanup_at = (
+                    _timestamp(now + cancelled_ttl)
+                    if cancelled_ttl is not None
+                    else None
+                )
+                await cursor.execute(
+                    "UPDATE messages SET status=?, available_at=NULL, last_action='cancelled', "
+                    "last_reason=?, cleanup_at=? WHERE id=?",
+                    (MessageStatus.CANCELLED.value, reason, cleanup_at, message_id),
+                )
+                await cursor.execute("COMMIT")
+            except Exception:
+                await cursor.execute("ROLLBACK")
+                raise
+        await metric(broker.metrics, "cancelled_total", queue=row["queue"])
+        try:
+            message = broker._decode_message(
+                row["envelope"],
+                row["serializer_name"],
+                row["serializer_version"],
+            )
+            await event(
+                broker.middleware,
+                "cancelled",
+                message,
+                status=MessageStatus.CANCELLED.value,
+                attempt=row["attempt"],
+                reason=reason,
+                backend="sqlite",
+                event_sink=broker.event_sink,
+                serializer_name=row["serializer_name"],
+                serializer_version=row["serializer_version"],
+            )
+        except Exception:
+            logger.exception(
+                "taskqx failed to publish committed cancelled event",
+                extra={"message_id": message_id},
+            )
+        return CancelResult(
+            message_id, True, MessageStatus.CANCELLED, reason=reason
         )

@@ -39,20 +39,30 @@ def test_auto_cleanup_config_defaults_and_validation() -> None:
     assert cfg.acked_ttl == timedelta(hours=1)
     assert cfg.expired_ttl is None
     assert cfg.dead_lettered_ttl is None
+    assert cfg.cancelled_ttl is None
     assert cfg.batch_size == 100
     assert cfg.interval == timedelta(seconds=5)
     assert cfg.statuses == frozenset({MessageStatus.ACKED})
     assert cfg.ttl_for(MessageStatus.ACKED) == timedelta(hours=1)
+    assert cfg.ttl_for(MessageStatus.CANCELLED) is None
     assert cfg.ttl_for(MessageStatus.READY) is None
+
+    with_cancelled = AutoCleanupConfig(cancelled_ttl=timedelta(seconds=5))
+    assert with_cancelled.ttl_for(MessageStatus.CANCELLED) == timedelta(seconds=5)
+    assert with_cancelled.statuses == frozenset(
+        {MessageStatus.ACKED, MessageStatus.CANCELLED}
+    )
 
     disabled = AutoCleanupConfig(
         enabled=False,
         acked_ttl=timedelta(seconds=1),
         expired_ttl=timedelta(seconds=1),
         dead_lettered_ttl=timedelta(seconds=1),
+        cancelled_ttl=timedelta(seconds=1),
     )
     assert disabled.statuses == frozenset()
     assert disabled.ttl_for(MessageStatus.ACKED) is None
+    assert disabled.ttl_for(MessageStatus.CANCELLED) is None
 
     with pytest.raises(ValidationError):
         AutoCleanupConfig(enabled="yes")  # type: ignore[arg-type]
@@ -62,6 +72,8 @@ def test_auto_cleanup_config_defaults_and_validation() -> None:
         AutoCleanupConfig(expired_ttl=timedelta(seconds=-1))
     with pytest.raises(ValidationError):
         AutoCleanupConfig(dead_lettered_ttl=timedelta(seconds=-1))
+    with pytest.raises(ValidationError):
+        AutoCleanupConfig(cancelled_ttl=timedelta(seconds=-1))
     with pytest.raises(ValidationError):
         AutoCleanupConfig(batch_size=0)
     with pytest.raises(ValidationError):
@@ -456,3 +468,114 @@ async def test_redis_immediate_ack_deletes_in_finish_eval_with_zero_extra_evals(
     assert broker._maintenance.maybe_schedule_background_cleanup("jobs") is False
     await broker.close()
     assert broker._maintenance._cleanup_tasks == {}
+
+
+@pytest.mark.asyncio
+async def test_sqlite_cancelled_cleanup_and_immediate_zero_ttl() -> None:
+    now = [utc_now()]
+    metrics = _MetricRecorder()
+    async with SQLiteBroker(
+        clock=lambda: now[0],
+        metrics=metrics,
+        auto_cleanup=AutoCleanupConfig(cancelled_ttl=timedelta(seconds=20)),
+        queues={
+            "imm": QueueConfig(
+                auto_cleanup=AutoCleanupConfig(cancelled_ttl=timedelta(0))
+            )
+        },
+    ) as broker:
+        sub = await broker.submit(queue="jobs", payload={"kind": "delayed_clean"})
+        assert (await broker.cancel_message(sub.message_id, reason="stop")).cancelled
+        now[0] += timedelta(seconds=19)
+        assert await broker.cleanup("jobs") == 0
+        assert await broker.inspect_message(sub.message_id) is not None
+
+        now[0] += timedelta(seconds=1)
+        assert await broker.cleanup("jobs") == 1
+        assert await broker.inspect_message(sub.message_id) is None
+        assert len((await broker.list_message_summaries("jobs")).items) == 0
+        assert (await broker.check_consistency("jobs")).consistent
+
+        imm = await broker.submit(queue="imm", payload={"kind": "zero_ttl"})
+        assert (await broker.cancel_message(imm.message_id)).cancelled
+        assert (await broker.check_consistency("imm")).consistent
+        assert await broker.cleanup("imm") == 1
+        assert len((await broker.list_message_summaries("imm")).items) == 0
+        assert (await broker.check_consistency("imm")).consistent
+        assert any(
+            name == "cleaned_total" and value == 1 and labels["queue"] == "imm"
+            for name, value, labels in metrics.counts
+        )
+
+
+@pytest.mark.redis
+@pytest.mark.asyncio
+async def test_redis_cancelled_cleanup_and_delete_queue() -> None:
+    from uuid import uuid4
+
+    pytest.importorskip("redis.asyncio")
+    namespace = f"taskqx-cancel-cleanup-{uuid4()}"
+    broker = RedisBroker.from_url(
+        namespace=namespace,
+        auto_cleanup=AutoCleanupConfig(cancelled_ttl=timedelta(milliseconds=40)),
+    )
+    await broker.start()
+    try:
+        sub = await broker.submit(queue="jobs", payload={"k": "v"})
+        assert (await broker.cancel_message(sub.message_id, reason="bye")).cancelled
+        assert (
+            await broker._redis.zcard(
+                broker._queue_key("jobs", "cleanup:cancelled")
+            )
+            == 1
+        )
+        assert (await broker.check_consistency("jobs")).consistent
+
+        await asyncio.sleep(0.06)
+        assert await broker.cleanup("jobs") == 1
+        assert await broker.inspect_message(sub.message_id) is None
+        assert len((await broker.list_message_summaries("jobs")).items) == 0
+        assert (
+            await broker._redis.zcard(
+                broker._queue_key("jobs", "cleanup:cancelled")
+            )
+            == 0
+        )
+        assert (
+            await broker._redis.hexists(
+                broker._message_index_key(), sub.message_id
+            )
+            == 0
+        )
+        assert (await broker.check_consistency("jobs")).consistent
+
+        queued = await broker.submit(queue="jobs", payload={"k": "v2"})
+        assert (await broker.cancel_message(queued.message_id)).cancelled
+        assert await broker.admin.delete_queue("jobs") == 1
+        assert (
+            await broker._redis.exists(
+                broker._queue_key("jobs", "cleanup:cancelled")
+            )
+            == 0
+        )
+    finally:
+        keys = [key async for key in broker._redis.scan_iter(match=f"{namespace}:*")]
+        if keys:
+            await broker._redis.unlink(*keys)
+        await broker.close()
+
+
+@pytest.mark.asyncio
+async def test_sqlite_scheduler_cleans_cancelled_messages_with_cancelled_ttl() -> None:
+    now = [utc_now()]
+    async with SQLiteBroker(
+        clock=lambda: now[0],
+        auto_cleanup=AutoCleanupConfig(cancelled_ttl=timedelta(seconds=10)),
+    ) as broker:
+        sub = await broker.submit(queue="jobs", payload={"s": 1})
+        assert (await broker.cancel_message(sub.message_id)).cancelled
+        scheduler = broker.scheduler()
+        assert await scheduler.tick() == 0
+        now[0] += timedelta(seconds=10)
+        assert await scheduler.tick() == 1
+        assert len((await broker.list_message_summaries("jobs")).items) == 0

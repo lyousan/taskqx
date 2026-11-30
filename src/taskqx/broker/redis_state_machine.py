@@ -7,10 +7,11 @@ from typing import TYPE_CHECKING
 
 from ..errors import LeaseLostError, ValidationError
 from ..observability import metric
-from ..types import FinishOutcome, MessageStatus
+from ..types import CancelResult, FinishOutcome, MessageStatus
 from ._time import datetime_from_timestamp as _datetime
 from ._time import timestamp as _timestamp
 from .redis_calls import (
+    cancel_message_call,
     claim_call,
     extend_lease_call,
     finish_call,
@@ -252,3 +253,47 @@ class RedisStateMachine:
                     metric_name="reclaimed_total",
                 )
         return restored
+
+    async def cancel_message(
+        self, message_id: str, *, reason: str | None = None
+    ) -> CancelResult:
+        broker = self._broker
+        broker._ensure_open()
+        if not isinstance(message_id, str):
+            raise ValidationError("message_id 必须是字符串")
+        if reason is not None and not isinstance(reason, str):
+            raise ValidationError("reason 必须是字符串或 None")
+        if not message_id:
+            return CancelResult(message_id, False, None)
+        queue = await broker._message_queue(message_id)
+        if queue is None:
+            return CancelResult(message_id, False, None)
+        for attempt_idx in range(2):
+            now = await broker._now()
+            result = await cancel_message_call(
+                broker,
+                queue=queue,
+                message_id=message_id,
+                now=_timestamp(now),
+                reason=reason or "",
+                cancelled_cleanup_ttl=broker._cleanup_ttl_seconds(
+                    queue, MessageStatus.CANCELLED
+                ),
+            ).execute(broker._redis)
+            flag = int(result[0])
+            raw_status = (
+                result[1].decode() if isinstance(result[1], bytes) else str(result[1])
+            )
+            if flag == 1:
+                await broker._observability.cancelled(queue, message_id, reason=reason)
+                return CancelResult(
+                    message_id, True, MessageStatus.CANCELLED, reason=reason
+                )
+            if not raw_status and attempt_idx == 0:
+                next_queue = await broker._message_queue(message_id)
+                if next_queue is not None and next_queue != queue:
+                    queue = next_queue
+                    continue
+            status = MessageStatus(raw_status) if raw_status else None
+            return CancelResult(message_id, False, status)
+        return CancelResult(message_id, False, None)
