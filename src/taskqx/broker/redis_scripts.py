@@ -2,8 +2,36 @@
 
 BATCH_SUBMIT = """
 local count = tonumber(ARGV[1]); local output = {}
+local seen_dedup = {}; local base_backlog = {}; local added_backlog = {}
 for index = 0, count - 1 do
-  local key = index * 8; local arg = 2 + index * 15
+  local key = index * 8; local arg = 2 + index * 16
+  local duplicate = false
+  if ARGV[arg] ~= '' then
+    if seen_dedup[KEYS[key + 1]] or redis.call('GET', KEYS[key + 1]) then
+      duplicate = true
+    else
+      seen_dedup[KEYS[key + 1]] = true
+    end
+  end
+  if not duplicate then
+    local max_q = tonumber(ARGV[arg + 15] or '0')
+    if max_q and max_q > 0 and (ARGV[arg + 5] == 'ready' or ARGV[arg + 5] == 'delayed') then
+      local qkey = KEYS[key + 7]
+      local current_base = base_backlog[qkey]
+      if current_base == nil then
+        current_base = redis.call('ZCARD', KEYS[key + 7]) + redis.call('ZCARD', KEYS[key + 8])
+        base_backlog[qkey] = current_base
+      end
+      local delta = (added_backlog[qkey] or 0) + 1
+      if current_base + delta > max_q then
+        return {-1, ARGV[arg + 4], max_q, current_base}
+      end
+      added_backlog[qkey] = delta
+    end
+  end
+end
+for index = 0, count - 1 do
+  local key = index * 8; local arg = 2 + index * 16
   local duplicate = false
   if ARGV[arg] ~= '' then
     local old = redis.call('GET', KEYS[key + 1])
@@ -105,6 +133,12 @@ if expires > 0 and expires <= tonumber(ARGV[1]) then
   local exp_ttl = tonumber(ARGV[9] or '-1')
   if exp_ttl and exp_ttl >= 0 then local cleanup_at = tonumber(ARGV[1]) + exp_ttl; redis.call('HSET', KEYS[1], 'cleanup_at', cleanup_at); redis.call('ZADD', KEYS[7], cleanup_at, ARGV[2]) end
   return -1
+end
+if KEYS[8] and redis.call('HGET', KEYS[8], 'paused') == '1' then
+  redis.call('XACK', KEYS[5], ARGV[7], ARGV[8]); redis.call('XDEL', KEYS[5], ARGV[8])
+  local next_entry = redis.call('XADD', KEYS[5], '*', 'message_id', ARGV[2], 'envelope', redis.call('HGET', KEYS[1], 'envelope'))
+  redis.call('HSET', KEYS[1], 'entry_id', next_entry)
+  return -2
 end
 local attempt = redis.call('HINCRBY', KEYS[1], 'attempt', 1)
 redis.call('HSET', KEYS[1], 'status', 'leased', 'consumer_id', ARGV[3], 'delivery_id', ARGV[4], 'lease_token', ARGV[5], 'claimed_at', ARGV[1], 'lease_until', ARGV[6], 'last_action', '', 'entry_id', ARGV[8])
@@ -440,7 +474,13 @@ return cleaned
 
 # Single submit: eight keys; arguments mirror RedisSubmissionStore.submit.
 SUBMIT = """
-if ARGV[1] ~= '' then local old = redis.call('GET', KEYS[1]); if old then return {0, old, redis.call('PTTL', KEYS[1])} end; redis.call('SET', KEYS[1], ARGV[2], 'PX', ARGV[3]) end
+if ARGV[1] ~= '' then local old = redis.call('GET', KEYS[1]); if old then return {0, old, redis.call('PTTL', KEYS[1])} end end
+local max_q = tonumber(ARGV[16] or '0')
+if max_q and max_q > 0 and (ARGV[6] == 'ready' or ARGV[6] == 'delayed') then
+  local backlog = redis.call('ZCARD', KEYS[7]) + redis.call('ZCARD', KEYS[8])
+  if backlog >= max_q then return {-1, ARGV[5], max_q, backlog} end
+end
+if ARGV[1] ~= '' then redis.call('SET', KEYS[1], ARGV[2], 'PX', ARGV[3]) end
 local entry = ''
 if ARGV[6] == 'ready' then entry = redis.call('XADD', KEYS[3], '*', 'message_id', ARGV[2], 'envelope', ARGV[4]); redis.call('ZADD', KEYS[7], ARGV[12], ARGV[2]) end
 redis.call('HSET', KEYS[2], 'envelope', ARGV[4], 'queue', ARGV[5], 'status', ARGV[6], 'entry_id', entry, 'attempt', '0', 'max_attempts', ARGV[7], 'created_at', ARGV[8], 'expires_at', ARGV[9], 'available_at', ARGV[13], 'serializer_name', ARGV[10], 'serializer_version', ARGV[11], 'workflow_id', ARGV[14], 'parent_id', ARGV[15])
@@ -505,4 +545,15 @@ for i = 1, (#ARGV - 1) do
   table.insert(output, code)
 end
 return output
+"""
+
+# KEYS: queue_meta_hash
+# ARGV: paused ('1' or '0'), updated_at
+SET_QUEUE_PAUSED = """
+local was = redis.call('HGET', KEYS[1], 'paused') == '1' and 1 or 0
+redis.call('HSET', KEYS[1], 'paused', ARGV[1], 'updated_at', ARGV[2])
+if ARGV[1] == '1' then
+  return was == 0 and 1 or 0
+end
+return was == 1 and 1 or 0
 """

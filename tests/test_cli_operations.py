@@ -889,3 +889,161 @@ def test_cli_scheduler_run_handles_sigterm_and_eq_dlq_purge_guards(
     stopped = json.loads(stdout)
     assert stopped["status"] == "stopped"
     assert stopped["queues"] == ["jobs"]
+
+
+def test_cli_queue_pause_and_resume_guards_and_json(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    database = tmp_path / "cli-pause.db"
+
+    async def seed() -> None:
+        async with SQLiteBroker(database) as broker:
+            await broker.submit(queue="jobs", payload={"secret": "pause-secret"})
+
+    asyncio.run(seed())
+    capsys.readouterr()
+
+    assert main(["--sqlite", str(database), "queue", "pause", "jobs"]) == 2
+    assert "--yes" in capsys.readouterr().err
+    assert main(["--sqlite", str(database), "queue", "resume", "jobs"]) == 2
+    assert "--yes" in capsys.readouterr().err
+
+    assert (
+        main(["--sqlite", str(database), "--json", "queue", "pause", "jobs", "--yes"])
+        == 0
+    )
+    paused_out = json.loads(capsys.readouterr().out)
+    assert paused_out == {
+        "backend": "sqlite",
+        "namespace": None,
+        "queue": "jobs",
+        "paused": True,
+    }
+
+    assert main(["--sqlite", str(database), "--json", "queue", "inspect", "jobs"]) == 0
+    assert json.loads(capsys.readouterr().out)["stats"]["paused"] is True
+
+    assert main(["--sqlite", str(database), "--json", "queue", "list"]) == 0
+    assert json.loads(capsys.readouterr().out)["queues"][0]["paused"] is True
+
+    assert (
+        main(["--sqlite", str(database), "--json", "queue", "resume", "jobs", "--yes"])
+        == 0
+    )
+    resumed_out = json.loads(capsys.readouterr().out)
+    assert resumed_out == {
+        "backend": "sqlite",
+        "namespace": None,
+        "queue": "jobs",
+        "paused": False,
+    }
+
+    assert main(["--sqlite", str(database), "--json", "queue", "inspect", "jobs"]) == 0
+    assert json.loads(capsys.readouterr().out)["stats"]["paused"] is False
+
+
+@pytest.mark.redis
+def test_cli_redis_queue_pause_and_resume(capsys: pytest.CaptureFixture[str]) -> None:
+    redis_async = pytest.importorskip("redis.asyncio")
+    namespace = f"taskqx-cli-pause-{uuid4()}"
+    redis_url = "redis://127.0.0.1:6379/2"
+
+    async def seed() -> None:
+        async with RedisBroker.from_url(redis_url, namespace=namespace) as broker:
+            await broker.submit(queue="jobs", payload={"token": "secret"})
+
+    async def cleanup_ns() -> None:
+        client = redis_async.Redis.from_url(redis_url, decode_responses=True)
+        try:
+            keys = [key async for key in client.scan_iter(match=f"{namespace}:*")]
+            if keys:
+                await client.unlink(*keys)
+        finally:
+            await client.aclose()
+
+    try:
+        asyncio.run(seed())
+        capsys.readouterr()
+
+        assert (
+            main(
+                [
+                    "--redis-url",
+                    redis_url,
+                    "--namespace",
+                    namespace,
+                    "queue",
+                    "pause",
+                    "jobs",
+                ]
+            )
+            == 2
+        )
+        assert "--yes" in capsys.readouterr().err
+
+        assert (
+            main(
+                [
+                    "--redis-url",
+                    redis_url,
+                    "--namespace",
+                    namespace,
+                    "--json",
+                    "queue",
+                    "pause",
+                    "jobs",
+                    "--yes",
+                ]
+            )
+            == 0
+        )
+        paused_out = json.loads(capsys.readouterr().out)
+        assert paused_out == {
+            "backend": "redis",
+            "namespace": namespace,
+            "queue": "jobs",
+            "paused": True,
+        }
+
+        assert (
+            main(
+                [
+                    "--redis-url",
+                    redis_url,
+                    "--namespace",
+                    namespace,
+                    "--json",
+                    "queue",
+                    "inspect",
+                    "jobs",
+                ]
+            )
+            == 0
+        )
+        assert json.loads(capsys.readouterr().out)["stats"]["paused"] is True
+
+        assert (
+            main(
+                [
+                    "--redis-url",
+                    redis_url,
+                    "--namespace",
+                    namespace,
+                    "--json",
+                    "queue",
+                    "resume",
+                    "jobs",
+                    "--yes",
+                ]
+            )
+            == 0
+        )
+        resumed_out = json.loads(capsys.readouterr().out)
+        assert resumed_out == {
+            "backend": "redis",
+            "namespace": namespace,
+            "queue": "jobs",
+            "paused": False,
+        }
+    finally:
+        asyncio.run(cleanup_ns())

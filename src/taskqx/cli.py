@@ -52,6 +52,10 @@ def main(argv: list[str] | None = None) -> int:
     queue_cleanup.add_argument("queue", nargs="?", default=None)
     queue_cleanup.add_argument("--limit", type=int, default=None)
     queue_cleanup.add_argument("--yes", action="store_true")
+    for control_command in ("pause", "resume"):
+        queue_control = queue.add_parser(control_command)
+        queue_control.add_argument("queue")
+        queue_control.add_argument("--yes", action="store_true")
     message = commands.add_parser("message").add_subparsers(
         dest="message_command", required=True
     )
@@ -625,6 +629,16 @@ async def _run_queue(
             raise ValidationError("清理到期终态消息会永久删除记录；请显式传入 --yes")
         cleaned = await broker.cleanup(args.queue, limit=args.limit)
         return _print({**context, "queue": args.queue, "cleaned": cleaned}, args)
+    if args.queue_command in {"pause", "resume"}:
+        paused = args.queue_command == "pause"
+        if not args.yes:
+            verb = "暂停" if paused else "恢复"
+            raise ValidationError(f"{verb}队列会改变消费状态；请显式传入 --yes")
+        if paused:
+            await broker.pause_queue(args.queue)
+        else:
+            await broker.resume_queue(args.queue)
+        return _print({**context, "queue": args.queue, "paused": paused}, args)
     if args.apply and not args.yes:
         raise ValidationError(
             "修复一致性会改变持久化索引；请同时传入 --apply --yes"

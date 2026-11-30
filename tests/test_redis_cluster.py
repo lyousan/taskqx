@@ -653,3 +653,47 @@ async def test_cluster_scan_handles_mapping_cursors_from_cluster_clients() -> No
                     await cleanup.unlink(*keys)
         finally:
             await cleanup.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.redis
+async def test_cluster_migration_preserves_paused_queue_meta() -> None:
+    from redis.asyncio import Redis
+
+    namespace = f"taskqx-cluster-pause-mig-{uuid4()}"
+    raw = Redis.from_url("redis://127.0.0.1:6379/2", decode_responses=True)
+    standalone = RedisBroker(raw, namespace=namespace)
+    await standalone.start()
+    try:
+        await standalone.submit(queue="jobs", payload={"n": 1})
+        await standalone.pause_queue("jobs")
+        assert await standalone.is_queue_paused("jobs") is True
+
+        cluster_migrator = RedisBroker(
+            _CrossSlotEnforcingProxy(raw), namespace=namespace, cluster_mode=True
+        )
+        dry = await cluster_migrator.migrate_keyspace(dry_run=True, target_version="3")
+        assert not dry.conflicts
+        assert f"{namespace}:queue:jobs:meta" in dry.migrated_keys
+
+        applied = await cluster_migrator.migrate_keyspace(
+            dry_run=False, target_version="3"
+        )
+        assert not applied.conflicts
+        assert await cluster_migrator.is_queue_paused("jobs") is True
+        assert (await cluster_migrator.observe_queue("jobs")).paused is True
+        assert await cluster_migrator._claim("jobs", "c1", 30.0) is None
+        await cluster_migrator.resume_queue("jobs")
+        delivery = await cluster_migrator.consumer("jobs").__anext__()
+        assert await delivery.ack() is FinishOutcome.ACKED
+        await cluster_migrator.close()
+    finally:
+        await standalone.close()
+        cleanup = Redis.from_url("redis://127.0.0.1:6379/2", decode_responses=True)
+        try:
+            for pattern in (f"{namespace}:*", f"{{{namespace}:queue:*}}:*"):
+                keys = [key async for key in cleanup.scan_iter(match=pattern)]
+                if keys:
+                    await cleanup.unlink(*keys)
+        finally:
+            await cleanup.aclose()
