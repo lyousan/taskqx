@@ -23,7 +23,14 @@ from ..consistency import (
     RepairReport,
 )
 from ..errors import BrokerClosedError, SerializerUnavailableError, ValidationError
-from ..health import HealthCheck, HealthReport
+from ..health import (
+    DEFAULT_SCHEDULER_STALE_AFTER,
+    HealthCheck,
+    HealthReport,
+    SchedulerHeartbeat,
+    resolve_scheduler_thresholds,
+    scheduler_health_check,
+)
 from ..middleware import AroundHandleInterceptor, Middleware
 from ..naming import validate_persistent_name
 from ..observability import EventSink, MetricsSink, metric
@@ -140,6 +147,8 @@ class RedisBroker:
         event_sink: EventSink | None = None,
         events: EventSink | None = None,
         allow_legacy_names: bool = False,
+        scheduler_stale_after: float | timedelta = DEFAULT_SCHEDULER_STALE_AFTER,
+        scheduler_error_after: float | timedelta | None = None,
     ) -> None:
         if (
             isinstance(default_max_attempts, bool)
@@ -172,6 +181,15 @@ class RedisBroker:
             raise ValidationError("default_ack_tombstone_ttl 必须为正数 timedelta")
         if auto_cleanup is not None and not isinstance(auto_cleanup, AutoCleanupConfig):
             raise ValidationError("auto_cleanup 必须是 AutoCleanupConfig 或 None")
+        (
+            self._scheduler_stale_after,
+            self._scheduler_error_after,
+        ) = resolve_scheduler_thresholds(
+            default_stale_after=DEFAULT_SCHEDULER_STALE_AFTER.total_seconds(),
+            default_error_after=None,
+            stale_after=scheduler_stale_after,
+            error_after=scheduler_error_after,
+        )
         validate_persistent_name(
             namespace, label="namespace", allow_legacy=allow_legacy_names
         )
@@ -306,6 +324,9 @@ class RedisBroker:
 
     def _schema_key(self) -> str:
         return f"{self._namespace}:meta:schema_version"
+
+    def _scheduler_meta_key(self) -> str:
+        return f"{self._namespace}:meta:scheduler"
 
     def _dedup_key(self, scope: str, key: str) -> str:
         """以固定长度摘要构造 dedup key，隔离特殊字符与分隔符。"""
@@ -795,10 +816,32 @@ class RedisBroker:
         *,
         queues: Iterable[str] | None = None,
         interval: timedelta = timedelta(seconds=1),
+        instance_id: str | None = None,
     ) -> BackendScheduler:
         """Create a backend-only lifecycle scheduler."""
 
-        return BackendScheduler(self, queues=queues, interval=interval)
+        return BackendScheduler(
+            self, queues=queues, interval=interval, instance_id=instance_id
+        )
+
+    async def _record_scheduler_heartbeat(
+        self,
+        *,
+        instance_id: str,
+        duration_seconds: float,
+        processed_count: int,
+    ) -> None:
+        self._ensure_open()
+        now = await self._now()
+        await self._redis.hset(
+            self._scheduler_meta_key(),
+            mapping={
+                "instance_id": instance_id,
+                "last_tick_at": str(_timestamp(now)),
+                "duration_seconds": f"{duration_seconds:.6f}",
+                "processed_count": str(int(processed_count)),
+            },
+        )
 
     async def _scheduler_queues(self) -> tuple[str, ...]:
         """Discover queues from the persisted catalog without maintenance."""
@@ -1354,9 +1397,20 @@ class RedisBroker:
                 unavailable.append(f"{name}@{version}")
         return legacy_messages
 
-    async def health_check(self) -> HealthReport:
+    async def health_check(
+        self,
+        *,
+        scheduler_stale_after: float | timedelta | None = None,
+        scheduler_error_after: float | timedelta | None = None,
+    ) -> HealthReport:
         """Run strictly read-only, bounded Redis diagnostics without claiming or modifying messages."""
 
+        stale_after, error_after = resolve_scheduler_thresholds(
+            default_stale_after=self._scheduler_stale_after,
+            default_error_after=self._scheduler_error_after,
+            stale_after=scheduler_stale_after,
+            error_after=scheduler_error_after,
+        )
         if self._closed:
             return HealthReport(
                 False,
@@ -1508,12 +1562,50 @@ class RedisBroker:
                 else None,
             )
         )
+        checks.append(
+            await self._check_scheduler_health(
+                stale_after=stale_after, error_after=error_after
+            )
+        )
         return HealthReport(
             all(check.status != "error" for check in checks),
             "redis",
             self._namespace,
             tuple(checks),
         )
+
+    async def _check_scheduler_health(
+        self, *, stale_after: float, error_after: float | None
+    ) -> HealthCheck:
+        try:
+            hgetall = getattr(self._redis, "hgetall", None)
+            raw = (
+                await hgetall(self._scheduler_meta_key())
+                if callable(hgetall)
+                else {}
+            )
+            if not raw:
+                return scheduler_health_check(
+                    None, now=None, stale_after=stale_after, error_after=error_after
+                )
+            text = {_as_text(k): _as_text(v) for k, v in raw.items()}
+            last_tick_at = _datetime(float(text["last_tick_at"]))
+            if last_tick_at is None:
+                raise ValueError("missing last_tick_at")
+            heartbeat = SchedulerHeartbeat(
+                instance_id=text["instance_id"],
+                last_tick_at=last_tick_at,
+                duration_seconds=float(text["duration_seconds"]),
+                processed_count=int(text["processed_count"]),
+            )
+            return scheduler_health_check(
+                heartbeat,
+                now=await self._now(),
+                stale_after=stale_after,
+                error_after=error_after,
+            )
+        except Exception as exc:  # noqa: BLE001 - report scheduler metadata errors cleanly
+            return HealthCheck("scheduler", "error", f"{type(exc).__name__}: {exc}")
 
     async def check_consistency(self, queue: str) -> ConsistencyReport:
         """Check Redis state hashes against all derived indexes and Stream state."""

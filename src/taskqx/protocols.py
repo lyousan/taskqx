@@ -103,7 +103,11 @@ class TaskBroker(Protocol):
         self, message: TaskMessage, **overrides: Any
     ) -> SubmitResult: ...
     def scheduler(
-        self, *, queues: Iterable[str] | None = None, interval: timedelta = ...
+        self,
+        *,
+        queues: Iterable[str] | None = None,
+        interval: timedelta = ...,
+        instance_id: str | None = None,
     ) -> Any: ...
     def consumer(
         self,
@@ -165,7 +169,12 @@ class TaskBroker(Protocol):
         cursor: str | None = None,
         limit: int = 100,
     ) -> Page[MessageSummary]: ...
-    async def health_check(self) -> HealthReport: ...
+    async def health_check(
+        self,
+        *,
+        scheduler_stale_after: float | timedelta | None = None,
+        scheduler_error_after: float | timedelta | None = None,
+    ) -> HealthReport: ...
     async def check_consistency(self, queue: str) -> ConsistencyReport: ...
     async def repair_consistency(
         self, queue: str, *, dry_run: bool = True
