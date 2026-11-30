@@ -196,6 +196,9 @@ class RedisAdmin:
                 "eq",
                 "stats",
                 "retention",
+                "cleanup:acked",
+                "cleanup:expired",
+                "cleanup:dead_lettered",
             )
         ]
         keys = [

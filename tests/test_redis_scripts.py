@@ -7,6 +7,7 @@ from taskqx.broker.redis_calls import (
     batch_submit_call,
     claim_call,
     cleanup_acked_call,
+    cleanup_terminal_call,
     due_delayed_call,
     expire_call,
     extend_lease_call,
@@ -21,6 +22,7 @@ from taskqx.broker.redis_scripts import (
     BATCH_SUBMIT,
     CLAIM,
     CLEANUP_ACKED,
+    CLEANUP_TERMINAL,
     DUE_DELAYED,
     EXPIRE,
     EXTEND_LEASE,
@@ -32,6 +34,7 @@ from taskqx.broker.redis_scripts import (
     SUBMIT,
 )
 from taskqx.submission.base import PreparedSubmission
+from taskqx.types import MessageStatus
 
 
 class _Keyspace:
@@ -136,6 +139,7 @@ def test_delivery_and_maintenance_call_layouts_match_lua() -> None:
         token="t",
         lease_until=20,
         entry_id="1-0",
+        expired_cleanup_ttl=60.0,
     )
     assert claim.script == CLAIM
     assert claim.keys == (
@@ -145,8 +149,9 @@ def test_delivery_and_maintenance_call_layouts_match_lua() -> None:
         "ns:queue:jobs:expiry",
         "ns:queue:jobs:stream",
         "ns:queue:jobs:ready",
+        "ns:queue:jobs:cleanup:expired",
     )
-    assert claim.args == ("10", "m1", "c", "d", "t", "20", "taskqx", "1-0")
+    assert claim.args == ("10", "m1", "c", "d", "t", "20", "taskqx", "1-0", "60.0")
     finish = finish_call(
         backend,
         queue="jobs",
@@ -160,11 +165,16 @@ def test_delivery_and_maintenance_call_layouts_match_lua() -> None:
         retry_available_at=20,
         max_attempts=3,
         ack_tombstone_ttl=300,
+        acked_cleanup_ttl=3600.0,
+        expired_cleanup_ttl=600.0,
+        dead_lettered_cleanup_ttl=-1.0,
     )
-    assert finish.script == FINISH and len(finish.keys) == 10
+    assert finish.script == FINISH and len(finish.keys) == 14
     assert (
         finish.keys[0] == "ns:queue:jobs:message:m1"
-        and finish.keys[-1] == "ns:queue:jobs:retention"
+        and finish.keys[9] == "ns:queue:jobs:retention"
+        and finish.keys[10] == "ns:queue:jobs:cleanup:acked"
+        and finish.keys[-1] == "ns:message-index"
     )
     assert finish.args == (
         "retry",
@@ -178,6 +188,9 @@ def test_delivery_and_maintenance_call_layouts_match_lua() -> None:
         "20",
         "3",
         "300",
+        "3600.0",
+        "600.0",
+        "-1.0",
     )
     extend = extend_lease_call(
         backend,
@@ -193,6 +206,7 @@ def test_delivery_and_maintenance_call_layouts_match_lua() -> None:
         "20",
         "m1",
         "taskqx",
+        "-1.0",
     )
     assert pel_recover_call(
         backend, queue="jobs", message_id="m1", entry_id="1-0"
@@ -205,6 +219,7 @@ def test_delivery_and_maintenance_call_layouts_match_lua() -> None:
         "10",
         "taskqx",
         "m1",
+        "-1.0",
     )
     assert (
         reclaim_lease_call(backend, queue="jobs", message_id="m1", now=10).script
@@ -214,6 +229,34 @@ def test_delivery_and_maintenance_call_layouts_match_lua() -> None:
     assert cleanup.script == CLEANUP_ACKED
     assert cleanup.keys == ("ns:queue:jobs:message:m1", "ns:queue:jobs:retention")
     assert cleanup.args == ("10", "m1")
+
+    batch_cleanup = cleanup_terminal_call(
+        backend,
+        queue="jobs",
+        status=MessageStatus.DEAD_LETTERED,
+        message_ids=("m1", "m2"),
+        now=100,
+    )
+    assert batch_cleanup.script == CLEANUP_TERMINAL
+    assert batch_cleanup.keys == (
+        "ns:queue:jobs:cleanup:dead_lettered",
+        "ns:queue:jobs:retention",
+        "ns:queue:jobs:dlq",
+        "ns:message-index",
+        "ns:queue:jobs:message:m1",
+        "ns:queue:jobs:message:m2",
+    )
+    assert batch_cleanup.args == ("100", "dead_lettered", "m1", "m2")
+
+    ack_cleanup = cleanup_terminal_call(
+        backend,
+        queue="jobs",
+        status=MessageStatus.ACKED,
+        message_ids=("m1",),
+        now=100,
+    )
+    assert ack_cleanup.keys[2] == ""
+    assert ack_cleanup.args == ("100", "acked", "m1")
 
 
 def test_replay_call_layouts_preserve_dedup_key_positions() -> None:
@@ -243,6 +286,7 @@ def test_replay_call_layouts_preserve_dedup_key_positions() -> None:
         "new",
         "ns:queue:repairs:message:m1",
         "ns:message-index",
+        "ns:queue:jobs:cleanup:dead_lettered",
     )
     assert dlq.args == ("m1", "encoded", "repairs", "0", "0", "10", "0", "60")
     eq = replay_expired_call(
@@ -259,9 +303,10 @@ def test_replay_call_layouts_preserve_dedup_key_positions() -> None:
         replacement_ttl=60,
     )
     assert eq.script == REPLAY_EXPIRED and eq.keys[1] == "ns:queue:jobs:eq"
-    assert eq.keys[-2:] == (
+    assert eq.keys[-3:] == (
         "ns:queue:repairs:message:m1",
         "ns:message-index",
+        "ns:queue:jobs:cleanup:expired",
     )
     assert eq.args == ("m1", "encoded", "0", "10", "1", "60", "repairs")
 
@@ -296,3 +341,6 @@ def test_delivery_and_maintenance_scripts_keep_transition_contracts() -> None:
     assert "lease_timeout" in RECLAIM_LEASE and "reclaimed_total" in RECLAIM_LEASE
     assert "status ~= 'acked'" in CLEANUP_ACKED
     assert "retention_until" in FINISH and "serializer_version" in SUBMIT
+    assert "UNLINK" in CLEANUP_TERMINAL and "HDEL" in CLEANUP_TERMINAL
+    assert "LREM" in CLEANUP_TERMINAL and "ZREM" in CLEANUP_TERMINAL
+    assert "cleanup_at" in CLEANUP_TERMINAL and "status ~= expected" in CLEANUP_TERMINAL

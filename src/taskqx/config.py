@@ -4,9 +4,90 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import timedelta
+from typing import TYPE_CHECKING
 
 from .errors import ValidationError
 from .retry import RetryPolicy
+
+if TYPE_CHECKING:
+    from .types import MessageStatus
+
+
+def _validate_optional_non_negative_ttl(value: timedelta | None, label: str) -> None:
+    if value is not None and (
+        not isinstance(value, timedelta) or value.total_seconds() < 0
+    ):
+        raise ValidationError(f"{label} 必须为非负 timedelta 或 None")
+
+
+@dataclass(frozen=True, slots=True)
+class AutoCleanupConfig:
+    """终态消息自动清理策略。
+
+    默认开启：ACKED 消息在 5 分钟 tombstone 剪枝后，默认 1 小时后彻底删除；
+    EXPIRED 与 DEAD_LETTERED 默认不自动清理，可显式配置 TTL（``timedelta(0)``
+    表示终结时立即清理）。
+    """
+
+    enabled: bool = True
+    acked_ttl: timedelta | None = timedelta(hours=1)
+    expired_ttl: timedelta | None = None
+    dead_lettered_ttl: timedelta | None = None
+    batch_size: int = 100
+    interval: timedelta = timedelta(seconds=5)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.enabled, bool):
+            raise ValidationError("AutoCleanupConfig.enabled 必须为 bool")
+        _validate_optional_non_negative_ttl(
+            self.acked_ttl, "AutoCleanupConfig.acked_ttl"
+        )
+        _validate_optional_non_negative_ttl(
+            self.expired_ttl, "AutoCleanupConfig.expired_ttl"
+        )
+        _validate_optional_non_negative_ttl(
+            self.dead_lettered_ttl, "AutoCleanupConfig.dead_lettered_ttl"
+        )
+        if (
+            isinstance(self.batch_size, bool)
+            or not isinstance(self.batch_size, int)
+            or self.batch_size < 1
+        ):
+            raise ValidationError("AutoCleanupConfig.batch_size 必须为正整数")
+        if (
+            not isinstance(self.interval, timedelta)
+            or self.interval.total_seconds() <= 0
+        ):
+            raise ValidationError("AutoCleanupConfig.interval 必须为正数 timedelta")
+
+    def ttl_for(self, status: MessageStatus) -> timedelta | None:
+        """返回指定状态对应的清理 TTL；未启用或非终态返回 ``None``。"""
+        if not self.enabled:
+            return None
+        from .types import MessageStatus as _MessageStatus
+
+        if status is _MessageStatus.ACKED:
+            return self.acked_ttl
+        if status is _MessageStatus.EXPIRED:
+            return self.expired_ttl
+        if status is _MessageStatus.DEAD_LETTERED:
+            return self.dead_lettered_ttl
+        return None
+
+    @property
+    def statuses(self) -> frozenset[MessageStatus]:
+        """返回当前配置开启自动清理的终态集合。"""
+        from .types import MessageStatus as _MessageStatus
+
+        return frozenset(
+            status
+            for status in (
+                _MessageStatus.ACKED,
+                _MessageStatus.EXPIRED,
+                _MessageStatus.DEAD_LETTERED,
+            )
+            if self.ttl_for(status) is not None
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,6 +106,7 @@ class QueueConfig:
     default_dedup_ttl: timedelta | None = None
     max_payload_bytes: int | None = None
     ack_tombstone_ttl: timedelta | None = None
+    auto_cleanup: AutoCleanupConfig | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -55,3 +137,7 @@ class QueueConfig:
             or self.ack_tombstone_ttl.total_seconds() <= 0
         ):
             raise ValidationError("QueueConfig.ack_tombstone_ttl 必须为正数或 None")
+        if self.auto_cleanup is not None and not isinstance(
+            self.auto_cleanup, AutoCleanupConfig
+        ):
+            raise ValidationError("QueueConfig.auto_cleanup 必须是 AutoCleanupConfig 或 None")

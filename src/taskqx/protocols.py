@@ -162,6 +162,9 @@ class TaskBroker(Protocol):
     async def repair_consistency(
         self, queue: str, *, dry_run: bool = True
     ) -> RepairReport: ...
+    async def cleanup(
+        self, queue: str | None = None, *, limit: int | None = None
+    ) -> int: ...
 
 
 class SubmissionStore(Protocol):

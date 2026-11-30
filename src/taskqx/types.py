@@ -276,4 +276,4 @@ class ExpiredMessage:
 
 
 # Kept as a compatibility import for callers that group public models under types.
-from .config import QueueConfig  # noqa: F401
+from .config import AutoCleanupConfig, QueueConfig  # noqa: F401

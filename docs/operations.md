@@ -77,6 +77,21 @@ attempt、创建/确认时间、serializer、最后操作/原因或 workflow/par
 到期后 `inspect_message()`/`observe_message()` 返回 `None`，`list_message_summaries()` 和 TUI 仍能查询
 该轻量记录并明确显示 payload 已清除；因此 retention 到期前先导出所有需要用于排障或审计的业务内容。
 
+在 tombstone 之后，两个 backend 默认还启用 `AutoCleanupConfig` 自动彻底清理终态消息（包含 Redis hash、
+`message-index` 以及 SQLite 对应记录），默认配置为 `enabled=True`、`acked_ttl=timedelta(hours=1)`、
+`expired_ttl=None`、`dead_lettered_ttl=None`、`batch_size=100`、`interval=timedelta(seconds=5)`：
+
+- **默认两阶段清理**：ACK 后 5 分钟剪枝业务 payload，1 小时后永久删除整条消息与索引；累计统计
+  （如 `acked_total`）始终保留。
+- **可配置范围与立即清理**：可通过 `RedisBroker(..., auto_cleanup=AutoCleanupConfig(...))`、
+  `SQLiteBroker(..., auto_cleanup=...)` 或单队列 `QueueConfig(auto_cleanup=...)` 扩展到 `expired_ttl`
+  与 `dead_lettered_ttl`，或将 `acked_ttl=timedelta(0)` 设为在 ACK 时直接删除；设置
+  `AutoCleanupConfig(enabled=False)` 可关闭默认清理。
+- **零额外运维与热路径限流**：Redis 为 `ACKED` hash 自动设置原生 `PEXPIRE`，且 `claim()`/`finish()`
+  热路径按 `interval` 节流触发非阻塞后台批量 Lua `UNLINK`（每次最多 `batch_size` 条），SQLite 则按
+  `interval` 在 `claim()` 内做有界批量删除；同时仍可通过 `await broker.cleanup(queue, limit=...)`
+  或常驻 `BackendScheduler` 显式推进。
+
 `TaskMessage.clone()` 返回没有 message identity 或投递状态的深拷贝 `SubmitRequest` 草稿。它默认
 继承 queue、payload、metadata、workflow、expiry、max_attempts、剩余 delay 和 payload schema；
 默认以来源 ID 写入 `parent_id`，并清除 dedup key/scope/TTL。需要无 lineage 的重新提交时传入

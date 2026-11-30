@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import aiosqlite
 
+from ..errors import ValidationError
 from ..observability import event, metric
 from ..types import MessageStatus
 from ._time import timestamp as _timestamp
@@ -39,6 +41,22 @@ class SQLiteMaintenance:
 
     def __init__(self, broker: SQLiteBroker) -> None:
         self._broker = broker
+        self._last_inline_cleanup: dict[str, float] = {}
+
+    def should_run_inline_cleanup(self, queue: str | None) -> bool:
+        """Throttle inline claim-path cleanup using monotonic interval."""
+        if queue is None:
+            return True
+        config = self._broker._auto_cleanup(queue)
+        now_mono = time.monotonic()
+        last_run = self._last_inline_cleanup.get(queue)
+        if (
+            last_run is not None
+            and now_mono - last_run < config.interval.total_seconds()
+        ):
+            return False
+        self._last_inline_cleanup[queue] = now_mono
+        return True
 
     async def run(self, queue: str | None = None) -> int:
         broker = self._broker
@@ -49,13 +67,126 @@ class SQLiteMaintenance:
             cursor = await broker._connection.cursor()
             await cursor.execute("BEGIN IMMEDIATE")
             try:
-                count, events = await self.maintain(cursor, broker._now(), queue)
+                count, events, cleaned_counts = await self.maintain_detail(
+                    cursor, broker._now(), queue
+                )
                 await cursor.execute("COMMIT")
             except Exception:
                 await cursor.execute("ROLLBACK")
                 raise
         await broker._emit_maintenance_events(events)
+        for item_queue, cleaned in cleaned_counts.items():
+            if cleaned > 0:
+                await metric(broker.metrics, "cleaned_total", cleaned, queue=item_queue)
         return count
+
+    async def cleanup(
+        self, queue: str | None = None, *, limit: int | None = None
+    ) -> int:
+        """Delete due terminal messages atomically in bounded batches."""
+        broker = self._broker
+        broker._ensure_open()
+        if queue is not None:
+            broker._validate_queue(queue)
+        if limit is not None and (
+            isinstance(limit, bool) or not isinstance(limit, int) or limit < 1
+        ):
+            raise ValidationError("limit 必须为正整数或 None")
+        await broker.start()
+        async with broker._lock:
+            assert broker._connection is not None
+            cursor = await broker._connection.cursor()
+            await cursor.execute("BEGIN IMMEDIATE")
+            try:
+                counts = await self.cleanup_due(
+                    cursor, broker._now(), queue, limit=limit
+                )
+                await cursor.execute("COMMIT")
+            except Exception:
+                await cursor.execute("ROLLBACK")
+                raise
+        total = 0
+        for item_queue, cleaned in counts.items():
+            total += cleaned
+            if cleaned > 0:
+                await metric(broker.metrics, "cleaned_total", cleaned, queue=item_queue)
+        return total
+
+    async def cleanup_due(
+        self,
+        cursor: aiosqlite.Cursor,
+        now: datetime,
+        queue: str | None = None,
+        *,
+        limit: int | None = None,
+    ) -> dict[str, int]:
+        """Remove due terminal messages and matching audit rows inside a transaction."""
+        broker = self._broker
+        now_ts = _timestamp(now)
+        if queue is None:
+            rows = tuple(
+                await (
+                    await cursor.execute(
+                        "SELECT DISTINCT queue FROM messages "
+                        "WHERE cleanup_at IS NOT NULL AND cleanup_at<=? ORDER BY queue",
+                        (now_ts,),
+                    )
+                ).fetchall()
+            )
+            counts: dict[str, int] = {}
+            remaining = limit
+            for row in rows:
+                if remaining is not None and remaining <= 0:
+                    break
+                item_queue = str(row["queue"])
+                sub_counts = await self.cleanup_due(
+                    cursor, now, item_queue, limit=remaining
+                )
+                for q_name, count in sub_counts.items():
+                    counts[q_name] = counts.get(q_name, 0) + count
+                    if remaining is not None:
+                        remaining -= count
+            return counts
+
+        config = broker._auto_cleanup(queue)
+        statuses = sorted(status.value for status in config.statuses)
+        if not statuses:
+            return {}
+        effective_limit = config.batch_size if limit is None else limit
+        placeholders = ", ".join("?" for _ in statuses)
+        selected = tuple(
+            await (
+                await cursor.execute(
+                    f"SELECT id, status FROM messages WHERE queue=? AND status IN ({placeholders}) "
+                    "AND cleanup_at IS NOT NULL AND cleanup_at<=? "
+                    "ORDER BY cleanup_at, id LIMIT ?",
+                    (queue, *statuses, now_ts, effective_limit),
+                )
+            ).fetchall()
+        )
+        if not selected:
+            return {}
+        dead_letter_ids = [
+            (row["id"],)
+            for row in selected
+            if row["status"] == MessageStatus.DEAD_LETTERED.value
+        ]
+        expired_ids = [
+            (row["id"],)
+            for row in selected
+            if row["status"] == MessageStatus.EXPIRED.value
+        ]
+        all_ids = [(row["id"],) for row in selected]
+        if dead_letter_ids:
+            await cursor.executemany(
+                "DELETE FROM dead_letters WHERE message_id=?", dead_letter_ids
+            )
+        if expired_ids:
+            await cursor.executemany(
+                "DELETE FROM expired_messages WHERE message_id=?", expired_ids
+            )
+        await cursor.executemany("DELETE FROM messages WHERE id=?", all_ids)
+        return {queue: len(all_ids)}
 
     def event(
         self,
@@ -112,9 +243,28 @@ class SQLiteMaintenance:
                 )
 
     async def maintain(
-        self, cursor: aiosqlite.Cursor, now: datetime, queue: str | None = None
+        self,
+        cursor: aiosqlite.Cursor,
+        now: datetime,
+        queue: str | None = None,
+        *,
+        inline: bool = False,
     ) -> tuple[int, list[MaintenanceEvent]]:
-        """Apply due, expiry, lease-reclaim and ACK-tombstone cleanup atomically."""
+        """Apply due, expiry, lease-reclaim, auto-cleanup and ACK-tombstone pruning."""
+        count, events, _ = await self.maintain_detail(
+            cursor, now, queue, inline=inline
+        )
+        return count, events
+
+    async def maintain_detail(
+        self,
+        cursor: aiosqlite.Cursor,
+        now: datetime,
+        queue: str | None = None,
+        *,
+        inline: bool = False,
+    ) -> tuple[int, list[MaintenanceEvent], dict[str, int]]:
+        """Apply due, expiry, lease-reclaim, auto-cleanup and ACK-tombstone pruning."""
         broker = self._broker
         predicate, params = ("", []) if queue is None else (" AND queue=?", [queue])
         events: list[MaintenanceEvent] = []
@@ -200,19 +350,39 @@ class SQLiteMaintenance:
                         metric_name="reclaimed_total",
                     )
                 )
-        retained = tuple(
-            await (
-                await cursor.execute(
-                    "SELECT id FROM messages WHERE status=? AND retention_until IS NOT NULL AND retention_until<=?"
-                    + predicate,
-                    [MessageStatus.ACKED.value, _timestamp(now), *params],
-                )
-            ).fetchall()
-        )
-        retained_ids = [(row["id"],) for row in retained]
-        if retained_ids:
-            await cursor.executemany(
-                "UPDATE messages SET envelope=X'', payload_pruned=1, retention_until=NULL WHERE id=?",
-                retained_ids,
+        cleaned_counts: dict[str, int] = {}
+        retained_ids: list[tuple[Any]] = []
+        run_cleanup_pass = (not inline) or self.should_run_inline_cleanup(queue)
+        if run_cleanup_pass:
+            cleaned_counts = await self.cleanup_due(cursor, now, queue)
+            retention_limit_sql = ""
+            retention_params: list[Any] = [
+                MessageStatus.ACKED.value,
+                _timestamp(now),
+                *params,
+            ]
+            if queue is not None:
+                retention_limit_sql = " LIMIT ?"
+                retention_params.append(broker._auto_cleanup(queue).batch_size)
+            retained = tuple(
+                await (
+                    await cursor.execute(
+                        "SELECT id FROM messages WHERE status=? AND retention_until IS NOT NULL AND retention_until<=?"
+                        + predicate
+                        + retention_limit_sql,
+                        retention_params,
+                    )
+                ).fetchall()
             )
-        return len(expired) + len(due) + len(leases) + len(retained_ids), events
+            retained_ids = [(row["id"],) for row in retained]
+            if retained_ids:
+                await cursor.executemany(
+                    "UPDATE messages SET envelope=X'', payload_pruned=1, retention_until=NULL WHERE id=?",
+                    retained_ids,
+                )
+        cleaned_total = sum(cleaned_counts.values())
+        return (
+            len(expired) + len(due) + len(leases) + cleaned_total + len(retained_ids),
+            events,
+            cleaned_counts,
+        )
