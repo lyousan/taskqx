@@ -26,6 +26,7 @@ from taskqx.broker.redis_calls import (
     redis_cluster_slot,
     replay_dead_letter_call,
     replay_expired_call,
+    set_queue_paused_call,
     submit_call,
 )
 from taskqx.broker.redis_scripts import (
@@ -48,6 +49,7 @@ from taskqx.broker.redis_scripts import (
     RECLAIM_LEASE_BATCH,
     REPLAY_DEAD_LETTER,
     REPLAY_EXPIRED,
+    SET_QUEUE_PAUSED,
     SUBMIT,
 )
 from taskqx.errors import UnsupportedCapabilityError
@@ -201,12 +203,13 @@ def test_submission_call_layouts_match_lua_keys_and_argv() -> None:
         "0",
         "workflow",
         "parent",
+        "0",
     )
     batch = batch_submit_call(backend, [submission, _submission("m2")], ["dedup", ""])
     assert batch.script == BATCH_SUBMIT
     assert len(batch.keys) == 16 and batch.keys[:8] == single.keys
-    assert batch.args[:16] == ("2", *single.args)
-    assert batch.args[16] == "" and batch.args[17] == "m2"
+    assert batch.args[:17] == ("2", *single.args)
+    assert batch.args[17] == "" and batch.args[18] == "m2"
 
 
 def test_delivery_and_maintenance_call_layouts_match_lua() -> None:
@@ -232,6 +235,7 @@ def test_delivery_and_maintenance_call_layouts_match_lua() -> None:
         "ns:queue:jobs:stream",
         "ns:queue:jobs:ready",
         "ns:queue:jobs:cleanup:expired",
+        "ns:queue:jobs:meta",
     )
     assert claim.args == ("10", "m1", "c", "d", "t", "20", "taskqx", "1-0", "60.0")
     finish = finish_call(
@@ -393,9 +397,9 @@ def test_replay_call_layouts_preserve_dedup_key_positions() -> None:
     assert eq.args == ("m1", "encoded", "0", "10", "1", "60", "repairs")
 
 
-def test_batch_submit_script_keeps_eight_keys_and_fifteen_args_per_item() -> None:
+def test_batch_submit_script_keeps_eight_keys_and_sixteen_args_per_item() -> None:
     assert "index * 8" in BATCH_SUBMIT
-    assert "index * 15" in BATCH_SUBMIT
+    assert "index * 16" in BATCH_SUBMIT
     assert "return output" in BATCH_SUBMIT
 
 
@@ -605,6 +609,23 @@ def test_delete_audit_batch_call_layout_and_script_contract() -> None:
     assert eq_call.args == ("expired", "m3")
     assert "LREM" in DELETE_AUDIT_BATCH and "UNLINK" in DELETE_AUDIT_BATCH
     assert "HDEL" in DELETE_AUDIT_BATCH and "ZREM" in DELETE_AUDIT_BATCH
+
+
+def test_set_queue_paused_call_layout_and_script_contract() -> None:
+    backend = _Keyspace()
+    pause_call = set_queue_paused_call(
+        backend, queue="jobs", paused=True, updated_at=100.5
+    )
+    assert pause_call.script == SET_QUEUE_PAUSED
+    assert pause_call.keys == ("ns:queue:jobs:meta",)
+    assert pause_call.args == ("1", "100.5")
+
+    resume_call = set_queue_paused_call(
+        backend, queue="jobs", paused=False, updated_at=200.5
+    )
+    assert resume_call.keys == ("ns:queue:jobs:meta",)
+    assert resume_call.args == ("0", "200.5")
+    assert "HGET" in SET_QUEUE_PAUSED and "HSET" in SET_QUEUE_PAUSED
 
 
 class _ClusterKeyspace:
@@ -861,6 +882,12 @@ def test_every_cluster_single_queue_script_call_maps_all_keys_to_one_slot(
             queue=queue,
             status=MessageStatus.EXPIRED,
             message_ids=("m1",),
+        ),
+        set_queue_paused_call(
+            backend,
+            queue=queue,
+            paused=True,
+            updated_at=10.0,
         ),
     ]
 

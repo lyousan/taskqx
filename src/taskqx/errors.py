@@ -53,3 +53,7 @@ else:
 
 class RejectMessage(TaskqxError):
     """提示高层 Worker 直接拒绝当前消息并写入 DLQ。"""
+
+
+class QueueFullError(TaskqxError):
+    """队列活跃积压达到配置的 max_queue_size 上限。"""

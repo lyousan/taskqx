@@ -39,6 +39,8 @@ class RedisStateMachine:
         broker = self._broker
         broker._ensure_open()
         await broker._maintenance.run(queue, inline=True)
+        if await broker.is_queue_paused(queue):
+            return None
         await broker._ensure_group(queue)
         now = await broker._now()
         received = await broker._redis.xreadgroup(

@@ -261,6 +261,7 @@ class QueueStats:
     reclaimed_total: int
     dead_lettered_total: int
     delayed: int = 0
+    paused: bool = False
 
 
 @dataclass(frozen=True, slots=True)

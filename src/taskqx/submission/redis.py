@@ -9,9 +9,14 @@ from typing import Any, Protocol, TypeGuard
 
 from ..broker.redis_calls import RedisKeyspace, batch_submit_call, submit_call
 from ..capabilities import DedupGuarantee, SubmissionCapabilities
-from ..errors import BrokerClosedError, UnsupportedCapabilityError, ValidationError
+from ..errors import (
+    BrokerClosedError,
+    QueueFullError,
+    UnsupportedCapabilityError,
+    ValidationError,
+)
 from ..types import SubmitDecision, SubmitResult
-from .base import PreparedSubmission
+from .base import PreparedSubmission, resolve_max_queue_size
 
 
 class RedisSubmissionBackend(RedisKeyspace, Protocol):
@@ -135,11 +140,22 @@ class RedisSubmissionStore:
             raise ValidationError("当前 SubmissionStore 不支持 dedup")
         return ""
 
+    @staticmethod
+    def _raise_if_queue_full(values: Any) -> None:
+        if values and int(values[0]) == -1:
+            raise QueueFullError(
+                f"queue {str(values[1])!r} 活跃积压已达到 max_queue_size={int(values[2])}"
+            )
+
     async def submit(self, submission: PreparedSubmission) -> SubmitResult:
         self._broker._ensure_open()
         values = await submit_call(
-            self._broker, submission, self._dedup_redis_key(submission)
+            self._broker,
+            submission,
+            self._dedup_redis_key(submission),
+            max_queue_size=resolve_max_queue_size(self._broker, submission),
         ).execute(self._broker._redis)
+        self._raise_if_queue_full(values)
         if int(values[0]) == 0:
             ttl_left = int(values[2])
             return SubmitResult(
@@ -176,7 +192,12 @@ class RedisSubmissionStore:
             self._broker,
             submissions,
             [self._dedup_redis_key(submission) for submission in submissions],
+            max_queue_sizes=[
+                resolve_max_queue_size(self._broker, submission)
+                for submission in submissions
+            ],
         ).execute(self._broker._redis)
+        self._raise_if_queue_full(values)
         results: list[SubmitResult] = []
         for index, submission in enumerate(submissions):
             accepted, message_id, ttl_or_entry, entry = values[
