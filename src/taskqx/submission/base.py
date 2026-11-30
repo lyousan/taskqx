@@ -43,6 +43,7 @@ class CallbackSubmissionStore:
         stores_original_message_id=True,
         atomic_submit=True,
         batch_submit=False,
+        cross_queue_batch_atomic=False,
     )
 
     def __init__(

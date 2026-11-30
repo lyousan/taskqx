@@ -11,7 +11,11 @@ from datetime import datetime
 from typing import Any
 
 from .broker import RedisBroker, SQLiteBroker
-from .errors import SerializerUnavailableError, ValidationError
+from .errors import (
+    SerializerUnavailableError,
+    UnsupportedCapabilityError,
+    ValidationError,
+)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -20,6 +24,7 @@ def main(argv: list[str] | None = None) -> int:
     source.add_argument("--sqlite", metavar="PATH", default="taskqx.db")
     source.add_argument("--redis-url", metavar="URL")
     parser.add_argument("--namespace", default="taskqx")
+    parser.add_argument("--cluster-mode", action="store_true")
     parser.add_argument("--json", action="store_true", dest="as_json")
     parser.add_argument("--include-payload", action="store_true")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -57,6 +62,10 @@ def main(argv: list[str] | None = None) -> int:
     migrate_keyspace = redis.add_parser("migrate-keyspace")
     migrate_keyspace.add_argument("--apply", action="store_true")
     migrate_keyspace.add_argument("--yes", action="store_true")
+    migrate_keyspace.add_argument("--target-version", choices=("2", "3"), default=None)
+    migrate_keyspace.add_argument(
+        "--cluster-mode", action="store_true", default=argparse.SUPPRESS
+    )
     for interactive_command in ("tui", "shell"):
         interactive = commands.add_parser(interactive_command)
         interactive_source = interactive.add_mutually_exclusive_group()
@@ -70,7 +79,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return asyncio.run(_run(args))
-    except ValidationError as exc:
+    except (ValidationError, UnsupportedCapabilityError) as exc:
         print(f"taskqx: error: {exc}", file=sys.stderr)
         return 2
     except Exception as exc:  # noqa: BLE001 - surface backend connection failures cleanly to operators
@@ -83,9 +92,14 @@ def main(argv: list[str] | None = None) -> int:
 
 async def _run(args: argparse.Namespace) -> int:
     broker: SQLiteBroker | RedisBroker
+    cluster_mode = bool(getattr(args, "cluster_mode", False))
     if args.redis_url:
-        broker = RedisBroker.from_url(args.redis_url, namespace=args.namespace)
+        broker = RedisBroker.from_url(
+            args.redis_url, namespace=args.namespace, cluster_mode=cluster_mode
+        )
     else:
+        if cluster_mode:
+            raise ValidationError("--cluster-mode 仅适用于 Redis backend")
         broker = SQLiteBroker(args.sqlite)
     backend = "redis" if args.redis_url else "sqlite"
     namespace = args.namespace if args.redis_url else None
@@ -103,10 +117,14 @@ async def _run(args: argparse.Namespace) -> int:
                 raise ValidationError(
                     "迁移 Redis keyspace 会改变持久化消息；请同时传入 --apply --yes"
                 )
-            return _print(
-                await broker.migrate_keyspace(dry_run=not args.apply),
-                args,
+            if cluster_mode and args.target_version == "2":
+                raise ValidationError("--cluster-mode 与 --target-version 2 不能同时使用")
+            target_version = args.target_version or ("3" if cluster_mode else None)
+            migration_report = await broker.migrate_keyspace(
+                dry_run=not args.apply, target_version=target_version
             )
+            _print(migration_report, args)
+            return 1 if migration_report.conflicts else 0
         if args.command == "health":
             report = await broker.health_check()
             _print(report, args)

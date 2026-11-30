@@ -2,6 +2,8 @@
 
 from datetime import datetime, timezone
 
+import pytest
+
 from taskqx.broker.redis_calls import (
     RedisScriptCall,
     batch_submit_call,
@@ -20,6 +22,7 @@ from taskqx.broker.redis_calls import (
     pel_recover_call,
     reclaim_lease_batch_call,
     reclaim_lease_call,
+    redis_cluster_slot,
     replay_dead_letter_call,
     replay_expired_call,
     submit_call,
@@ -45,6 +48,7 @@ from taskqx.broker.redis_scripts import (
     REPLAY_EXPIRED,
     SUBMIT,
 )
+from taskqx.errors import UnsupportedCapabilityError
 from taskqx.submission.base import PreparedSubmission
 from taskqx.types import MessageStatus
 
@@ -562,3 +566,299 @@ def test_cancel_message_call_layout_and_script_contract() -> None:
     assert cancelled_cleanup.keys[0] == "ns:queue:jobs:cleanup:cancelled"
     assert cancelled_cleanup.keys[2] == ""
     assert cancelled_cleanup.args == ("130", "cancelled", "m1")
+
+
+class _ClusterKeyspace:
+    _cluster_mode = True
+
+    def _tag(self, queue: str) -> str:
+        return f"{{ns:queue:{queue}}}"
+
+    def _message_key(self, queue: str, message_id: str) -> str:
+        return f"{self._tag(queue)}:message:{message_id}"
+
+    def _queue_key(self, queue: str, kind: str) -> str:
+        return f"{self._tag(queue)}:{kind}"
+
+    def _dedup_key(self, scope: str, key: str, *, queue: str) -> str:
+        return f"{self._tag(queue)}:dedup:{scope}:{key}"
+
+    def _message_index_key(self) -> str:
+        return "ns:message-index"
+
+    def _group_name(self) -> str:
+        return "taskqx"
+
+
+def _cluster_submission(queue: str, message_id: str) -> PreparedSubmission:
+    return PreparedSubmission(
+        message_id,
+        queue,
+        b"envelope",
+        "ready",
+        datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc),
+        123_000,
+        "scope",
+        "key",
+        45_000,
+        3,
+        "json",
+        "1",
+        None,
+        "workflow",
+        "parent",
+    )
+
+
+def test_redis_cluster_slot_matches_crc16_vectors() -> None:
+    # Official Redis Cluster / CRC16-CCITT XModem vectors.
+    assert redis_cluster_slot("") == 0
+    assert redis_cluster_slot("123456789") == 0x31C3 % 16384
+    assert redis_cluster_slot("{123456789}:suffix") == 0x31C3 % 16384
+    assert redis_cluster_slot("prefix:{ns:queue:jobs}:message:m1") == redis_cluster_slot(
+        "ns:queue:jobs"
+    )
+    assert redis_cluster_slot("{}non-empty") == redis_cluster_slot("{}non-empty")
+    assert redis_cluster_slot("{{nested}") == redis_cluster_slot("{nested")
+
+
+@pytest.mark.parametrize("queue", ("jobs", "billing:events", "q-alpha"))
+def test_every_cluster_single_queue_script_call_maps_all_keys_to_one_slot(
+    queue: str,
+) -> None:
+    backend = _ClusterKeyspace()
+    expected_slot = redis_cluster_slot(f"ns:queue:{queue}")
+    assert 0 <= expected_slot < 16384
+
+    sub = _cluster_submission(queue, "m1")
+    sub2 = _cluster_submission(queue, "m2")
+    dedup = backend._dedup_key("scope", "key", queue=queue)
+
+    calls: list[RedisScriptCall] = [
+        submit_call(backend, sub, dedup),
+        submit_call(backend, sub, ""),
+        batch_submit_call(backend, [sub, sub2], [dedup, ""]),
+        claim_call(
+            backend,
+            queue=queue,
+            message_id="m1",
+            now=10.0,
+            consumer_id="c1",
+            delivery_id="d1",
+            token="t1",
+            lease_until=20.0,
+            entry_id="1-0",
+            expired_cleanup_ttl=60.0,
+        ),
+        finish_call(
+            backend,
+            queue=queue,
+            message_id="m1",
+            action="ack",
+            delivery_id="d1",
+            token="t1",
+            now=10.0,
+            reason="",
+            error_type="",
+            retry_available_at=None,
+            max_attempts=3,
+            ack_tombstone_ttl=300.0,
+            acked_cleanup_ttl=0.0,
+            expired_cleanup_ttl=60.0,
+            dead_lettered_cleanup_ttl=60.0,
+        ),
+        finish_call(
+            backend,
+            queue=queue,
+            message_id="m1",
+            action="retry",
+            delivery_id="d1",
+            token="t1",
+            now=10.0,
+            reason="err",
+            error_type="RetryableError",
+            retry_available_at=20.0,
+            max_attempts=3,
+            ack_tombstone_ttl=300.0,
+        ),
+        extend_lease_call(
+            backend,
+            queue=queue,
+            message_id="m1",
+            delivery_id="d1",
+            token="t1",
+            lease_until=30.0,
+            expired_cleanup_ttl=60.0,
+        ),
+        pel_recover_call(backend, queue=queue, message_id="m1", entry_id="1-0"),
+        pel_recover_batch_call(
+            backend, queue=queue, entries=(("1-0", "m1"), ("2-0", "m2"))
+        ),
+        due_delayed_call(
+            backend, queue=queue, message_id="m1", now=10.0, expired_cleanup_ttl=60.0
+        ),
+        due_delayed_batch_call(
+            backend,
+            queue=queue,
+            message_ids=("m1", "m2"),
+            now=10.0,
+            expired_cleanup_ttl=60.0,
+        ),
+        expire_call(
+            backend, queue=queue, message_id="m1", now=10.0, expired_cleanup_ttl=60.0
+        ),
+        expire_batch_call(
+            backend,
+            queue=queue,
+            message_ids=("m1", "m2"),
+            now=10.0,
+            expired_cleanup_ttl=60.0,
+        ),
+        reclaim_lease_call(
+            backend,
+            queue=queue,
+            message_id="m1",
+            now=10.0,
+            expired_cleanup_ttl=60.0,
+            dead_lettered_cleanup_ttl=60.0,
+        ),
+        reclaim_lease_batch_call(
+            backend,
+            queue=queue,
+            message_ids=("m1", "m2"),
+            now=10.0,
+            expired_cleanup_ttl=60.0,
+            dead_lettered_cleanup_ttl=60.0,
+        ),
+        cleanup_acked_call(backend, queue=queue, message_id="m1", now=10.0),
+        cleanup_acked_batch_call(
+            backend, queue=queue, message_ids=("m1", "m2"), now=10.0
+        ),
+        *(
+            cleanup_terminal_call(
+                backend,
+                queue=queue,
+                status=status,
+                message_ids=("m1", "m2"),
+                now=100.0,
+            )
+            for status in (
+                MessageStatus.ACKED,
+                MessageStatus.EXPIRED,
+                MessageStatus.DEAD_LETTERED,
+                MessageStatus.CANCELLED,
+            )
+        ),
+        replay_dead_letter_call(
+            backend,
+            source_queue=queue,
+            target_queue=queue,
+            message_id="m1",
+            envelope="enc",
+            attempt="0",
+            expires_at=0,
+            now=10.0,
+            old_dedup_key="",
+            new_dedup_key="",
+            keep=False,
+            replacement_ttl=0,
+        ),
+        replay_dead_letter_call(
+            backend,
+            source_queue=queue,
+            target_queue=queue,
+            message_id="m1",
+            envelope="enc",
+            attempt="0",
+            expires_at=0,
+            now=10.0,
+            old_dedup_key=dedup,
+            new_dedup_key=backend._dedup_key("s2", "k2", queue=queue),
+            keep=False,
+            replacement_ttl=60_000,
+        ),
+        replay_expired_call(
+            backend,
+            source_queue=queue,
+            target_queue=queue,
+            message_id="m1",
+            envelope="enc",
+            expires_at=0,
+            now=10.0,
+            old_dedup_key="",
+            new_dedup_key="",
+            keep=True,
+            replacement_ttl=0,
+        ),
+        replay_expired_call(
+            backend,
+            source_queue=queue,
+            target_queue=queue,
+            message_id="m1",
+            envelope="enc",
+            expires_at=0,
+            now=10.0,
+            old_dedup_key=dedup,
+            new_dedup_key=backend._dedup_key("s2", "k2", queue=queue),
+            keep=False,
+            replacement_ttl=60_000,
+        ),
+        cancel_message_call(
+            backend,
+            queue=queue,
+            message_id="m1",
+            now=10.0,
+            reason="abort",
+            cancelled_cleanup_ttl=30.0,
+        ),
+    ]
+
+    for call in calls:
+        assert call.keys, f"script call must pass KEYS: {call.script[:40]}"
+        assert "" not in call.keys, f"empty key hashes to slot 0: {call.keys}"
+        assert backend._message_index_key() not in call.keys, (
+            f"global message-index must not mix into single-slot Cluster script: {call.keys}"
+        )
+        slots = {redis_cluster_slot(key) for key in call.keys}
+        assert slots == {expected_slot}, (
+            f"CROSSSLOT risk for keys={call.keys}: slots={slots} expected={expected_slot}"
+        )
+
+
+def test_cluster_script_builders_reject_cross_queue_atomic_calls() -> None:
+    backend = _ClusterKeyspace()
+    with pytest.raises(UnsupportedCapabilityError, match="Cluster"):
+        batch_submit_call(
+            backend,
+            [_cluster_submission("q1", "m1"), _cluster_submission("q2", "m2")],
+            ["", ""],
+        )
+    with pytest.raises(UnsupportedCapabilityError, match="Cluster"):
+        replay_dead_letter_call(
+            backend,
+            source_queue="q1",
+            target_queue="q2",
+            message_id="m1",
+            envelope="enc",
+            attempt="0",
+            expires_at=0,
+            now=10.0,
+            old_dedup_key="",
+            new_dedup_key="",
+            keep=True,
+            replacement_ttl=0,
+        )
+    with pytest.raises(UnsupportedCapabilityError, match="Cluster"):
+        replay_expired_call(
+            backend,
+            source_queue="q1",
+            target_queue="q2",
+            message_id="m1",
+            envelope="enc",
+            expires_at=0,
+            now=10.0,
+            old_dedup_key="",
+            new_dedup_key="",
+            keep=True,
+            replacement_ttl=0,
+        )

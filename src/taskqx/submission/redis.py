@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+from dataclasses import replace
 from datetime import timedelta
 from typing import Any, Protocol, TypeGuard
 
 from ..broker.redis_calls import RedisKeyspace, batch_submit_call, submit_call
 from ..capabilities import DedupGuarantee, SubmissionCapabilities
-from ..errors import BrokerClosedError, ValidationError
+from ..errors import BrokerClosedError, UnsupportedCapabilityError, ValidationError
 from ..types import SubmitDecision, SubmitResult
 from .base import PreparedSubmission
 
@@ -19,27 +20,49 @@ class RedisSubmissionBackend(RedisKeyspace, Protocol):
     _redis: Any
 
     def _ensure_open(self) -> None: ...
-    def _dedup_key(self, scope: str, key: str) -> str: ...
+    def _dedup_key(
+        self, scope: str, key: str, *, queue: str | None = None
+    ) -> str: ...
 
 
 class _RedisStoreBackend:
     """Minimal backend adapter for configuring a store from a Redis client."""
 
-    def __init__(self, redis: Any, namespace: str) -> None:
+    def __init__(
+        self, redis: Any, namespace: str, *, cluster_mode: bool = False
+    ) -> None:
         self._redis, self._namespace, self._closed = redis, namespace, False
+        self._cluster_mode = cluster_mode
 
     def _ensure_open(self) -> None:
         if self._closed:
             raise BrokerClosedError("broker 已关闭")
 
+    def _queue_tag(self, queue: str) -> str:
+        return f"{{{self._namespace}:queue:{queue}}}"
+
     def _queue_key(self, queue: str, kind: str) -> str:
+        if self._cluster_mode:
+            return f"{self._queue_tag(queue)}:{kind}"
         return f"{self._namespace}:queue:{queue}:{kind}"
 
     def _message_key(self, queue: str, message_id: str) -> str:
+        if self._cluster_mode:
+            return f"{self._queue_tag(queue)}:message:{message_id}"
         return f"{self._namespace}:queue:{queue}:message:{message_id}"
 
-    def _dedup_key(self, scope: str, key: str) -> str:
-        return f"{self._namespace}:dedup:{hashlib.sha256(scope.encode()).hexdigest()}:{hashlib.sha256(key.encode()).hexdigest()}"
+    def _dedup_key(
+        self, scope: str, key: str, *, queue: str | None = None
+    ) -> str:
+        scope_hash = hashlib.sha256(scope.encode()).hexdigest()
+        key_hash = hashlib.sha256(key.encode()).hexdigest()
+        if self._cluster_mode:
+            if queue is None:
+                raise UnsupportedCapabilityError(
+                    "Cluster 模式下 dedup key 必须绑定到具体 queue"
+                )
+            return f"{self._queue_tag(queue)}:dedup:{scope_hash}:{key_hash}"
+        return f"{self._namespace}:dedup:{scope_hash}:{key_hash}"
 
     def _group_name(self) -> str:
         return "taskqx"
@@ -73,13 +96,38 @@ class RedisSubmissionStore:
         atomic_submit=True,
         batch_submit=True,
         batch_atomic=True,
+        cross_queue_batch_atomic=True,
+        global_dedup=False,
     )
 
-    def __init__(self, broker: object, *, namespace: str = "taskqx") -> None:
-        self._broker: RedisSubmissionBackend = (
-            broker
-            if _is_submission_backend(broker)
-            else _RedisStoreBackend(broker, namespace)
+    def __init__(
+        self,
+        broker: object,
+        *,
+        namespace: str = "taskqx",
+        cluster_mode: bool | None = None,
+    ) -> None:
+        if cluster_mode is not None and not isinstance(cluster_mode, bool):
+            raise ValidationError("cluster_mode 必须为 bool 或 None")
+        if _is_submission_backend(broker):
+            backend_cluster = bool(getattr(broker, "_cluster_mode", False))
+            if cluster_mode is not None and cluster_mode != backend_cluster:
+                raise UnsupportedCapabilityError(
+                    "SubmissionStore 的 cluster_mode 与 RedisBroker 不一致"
+                )
+            self._cluster_mode = backend_cluster
+            self._broker: RedisSubmissionBackend = broker
+        else:
+            self._cluster_mode = bool(cluster_mode)
+            self._broker = _RedisStoreBackend(
+                broker, namespace, cluster_mode=self._cluster_mode
+            )
+        self.capabilities = replace(
+            type(self).capabilities,
+            cross_queue_batch_atomic=not self._cluster_mode,
+            global_dedup=(
+                type(self).capabilities.global_dedup and not self._cluster_mode
+            ),
         )
 
     def _dedup_redis_key(self, submission: PreparedSubmission) -> str:
@@ -120,6 +168,10 @@ class RedisSubmissionStore:
         if not submissions:
             return []
         self._broker._ensure_open()
+        if self._cluster_mode and len({submission.queue for submission in submissions}) > 1:
+            raise UnsupportedCapabilityError(
+                "Cluster 模式下 submit_many(..., atomic=True) 不支持跨队列原子提交"
+            )
         values = await batch_submit_call(
             self._broker,
             submissions,
@@ -169,6 +221,8 @@ class RedisStringDedupSubmissionStore(RedisSubmissionStore):
         atomic_submit=True,
         batch_submit=True,
         batch_atomic=True,
+        cross_queue_batch_atomic=True,
+        global_dedup=True,
     )
 
     def _dedup_redis_key(self, submission: PreparedSubmission) -> str:
@@ -177,4 +231,8 @@ class RedisStringDedupSubmissionStore(RedisSubmissionStore):
         assert (
             submission.dedup_scope is not None and submission.dedup_ttl_ms is not None
         )
+        if self._cluster_mode:
+            return self._broker._dedup_key(
+                submission.dedup_scope, submission.dedup_key, queue=submission.queue
+            )
         return self._broker._dedup_key(submission.dedup_scope, submission.dedup_key)

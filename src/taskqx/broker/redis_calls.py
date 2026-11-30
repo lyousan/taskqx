@@ -8,12 +8,14 @@ be asserted without a Redis server.
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 from weakref import WeakKeyDictionary
 
+from ..errors import UnsupportedCapabilityError
 from ..submission.base import PreparedSubmission
 from ..types import MessageStatus
 from ._time import timestamp as _timestamp
@@ -106,6 +108,32 @@ class RedisScriptCall:
             return await evalsha(sha, len(self.keys), *self.keys, *self.args)
 
 
+_REDIS_CLUSTER_SLOTS = 16384
+
+
+def redis_cluster_slot(key: str) -> int:
+    """Compute the Redis Cluster CRC16 hash slot (0..16383) for ``key``."""
+    raw = key.encode("utf-8")
+    start = raw.find(b"{")
+    if start != -1:
+        end = raw.find(b"}", start + 1)
+        if end != -1 and end != start + 1:
+            raw = raw[start + 1 : end]
+    return binascii.crc_hqx(raw, 0) % _REDIS_CLUSTER_SLOTS
+
+
+def _is_cluster_mode(backend: RedisKeyspace) -> bool:
+    return bool(getattr(backend, "_cluster_mode", False))
+
+
+def _ensure_same_cluster_slot(keys: Sequence[str], *, context: str) -> None:
+    slots = {redis_cluster_slot(key) for key in keys}
+    if len(slots) > 1:
+        raise UnsupportedCapabilityError(
+            f"Cluster 模式下 {context} 涉及多个不同 hash slot，无法单脚本原子执行"
+        )
+
+
 class RedisKeyspace(Protocol):
     """Stable internal key-building contract shared by Redis script callers."""
 
@@ -123,18 +151,28 @@ def submit_call(
         submission.expires_at_ms / 1000 if submission.expires_at_ms is not None else 0
     )
     now = str(_timestamp(submission.created_at))
+    cluster_mode = _is_cluster_mode(backend)
+    message_key = backend._message_key(submission.queue, submission.message_id)
+    dedup_slot_key = (
+        dedup_key or backend._queue_key(submission.queue, "noop")
+        if cluster_mode
+        else dedup_key
+    )
+    keys = (
+        dedup_slot_key,
+        message_key,
+        backend._queue_key(submission.queue, "stream"),
+        backend._queue_key(submission.queue, "expiry"),
+        backend._queue_key(submission.queue, "eq"),
+        backend._queue_key(submission.queue, "stats"),
+        backend._queue_key(submission.queue, "ready"),
+        backend._queue_key(submission.queue, "delayed"),
+    )
+    if cluster_mode:
+        _ensure_same_cluster_slot(keys, context="SUBMIT")
     return RedisScriptCall(
         SUBMIT,
-        (
-            dedup_key,
-            backend._message_key(submission.queue, submission.message_id),
-            backend._queue_key(submission.queue, "stream"),
-            backend._queue_key(submission.queue, "expiry"),
-            backend._queue_key(submission.queue, "eq"),
-            backend._queue_key(submission.queue, "stats"),
-            backend._queue_key(submission.queue, "ready"),
-            backend._queue_key(submission.queue, "delayed"),
-        ),
+        keys,
         (
             dedup_key,
             submission.message_id,
@@ -163,6 +201,10 @@ def batch_submit_call(
     backend: RedisKeyspace, submissions: list[PreparedSubmission], dedup_keys: list[str]
 ) -> RedisScriptCall:
     """Build one atomic batch-submit call (eight keys / fifteen args each)."""
+    if _is_cluster_mode(backend) and len({s.queue for s in submissions}) > 1:
+        raise UnsupportedCapabilityError(
+            "Cluster 模式下 BATCH_SUBMIT 不支持跨队列原子提交"
+        )
     keys: list[str] = []
     args: list[str] = [str(len(submissions))]
     for submission, dedup_key in zip(submissions, dedup_keys, strict=True):
@@ -228,31 +270,34 @@ def finish_call(
     expired_cleanup_ttl: float = -1.0,
     dead_lettered_cleanup_ttl: float = -1.0,
 ) -> RedisScriptCall:
+    queue_keys = tuple(
+        backend._queue_key(queue, kind)
+        if kind != "message"
+        else backend._message_key(queue, message_id)
+        for kind in (
+            "message",
+            "leases",
+            "expiry",
+            "stream",
+            "eq",
+            "stats",
+            "dlq",
+            "ready",
+            "delayed",
+            "retention",
+            "cleanup:acked",
+            "cleanup:expired",
+            "cleanup:dead_lettered",
+        )
+    )
+    keys = (
+        queue_keys
+        if _is_cluster_mode(backend)
+        else (*queue_keys, backend._message_index_key())
+    )
     return RedisScriptCall(
         FINISH,
-        (
-            *(
-                backend._queue_key(queue, kind)
-                if kind != "message"
-                else backend._message_key(queue, message_id)
-                for kind in (
-                    "message",
-                    "leases",
-                    "expiry",
-                    "stream",
-                    "eq",
-                    "stats",
-                    "dlq",
-                    "ready",
-                    "delayed",
-                    "retention",
-                    "cleanup:acked",
-                    "cleanup:expired",
-                    "cleanup:dead_lettered",
-                )
-            ),
-            backend._message_index_key(),
-        ),
+        keys,
         (
             action,
             delivery_id,
@@ -574,17 +619,59 @@ def cleanup_terminal_call(
         MessageStatus.DEAD_LETTERED: "dlq",
         MessageStatus.EXPIRED: "eq",
     }.get(status)
+    cleanup_zset = backend._queue_key(queue, f"cleanup:{status.value}")
+    cluster_mode = _is_cluster_mode(backend)
+    audit_key = (
+        backend._queue_key(queue, audit_kind)
+        if audit_kind is not None
+        else (cleanup_zset if cluster_mode else "")
+    )
+    index_key = cleanup_zset if cluster_mode else backend._message_index_key()
     return RedisScriptCall(
         CLEANUP_TERMINAL,
         (
-            backend._queue_key(queue, f"cleanup:{status.value}"),
+            cleanup_zset,
             backend._queue_key(queue, "retention"),
-            backend._queue_key(queue, audit_kind) if audit_kind is not None else "",
-            backend._message_index_key(),
+            audit_key,
+            index_key,
             *(backend._message_key(queue, message_id) for message_id in message_ids),
         ),
         (str(now), status.value, *message_ids),
     )
+
+
+def _replay_keys(
+    backend: RedisKeyspace,
+    *,
+    source_queue: str,
+    target_queue: str,
+    audit_kind: str,
+    cleanup_kind: str,
+    message_id: str,
+    old_dedup_key: str,
+    new_dedup_key: str,
+) -> tuple[str, ...]:
+    cluster_mode = _is_cluster_mode(backend)
+    if cluster_mode and source_queue != target_queue:
+        raise UnsupportedCapabilityError(
+            "Cluster 模式下 replay 不支持跨队列目标 target_queue"
+        )
+    source_msg_key = backend._message_key(source_queue, message_id)
+    keys = (
+        source_msg_key,
+        backend._queue_key(source_queue, audit_kind),
+        backend._queue_key(target_queue, "stream"),
+        backend._queue_key(target_queue, "expiry"),
+        backend._queue_key(target_queue, "ready"),
+        old_dedup_key or source_msg_key if cluster_mode else old_dedup_key,
+        new_dedup_key or source_msg_key if cluster_mode else new_dedup_key,
+        backend._message_key(target_queue, message_id),
+        source_msg_key if cluster_mode else backend._message_index_key(),
+        backend._queue_key(source_queue, cleanup_kind),
+    )
+    if cluster_mode:
+        _ensure_same_cluster_slot(keys, context="REPLAY")
+    return keys
 
 
 def replay_dead_letter_call(
@@ -604,17 +691,15 @@ def replay_dead_letter_call(
 ) -> RedisScriptCall:
     return RedisScriptCall(
         REPLAY_DEAD_LETTER,
-        (
-            backend._message_key(source_queue, message_id),
-            backend._queue_key(source_queue, "dlq"),
-            backend._queue_key(target_queue, "stream"),
-            backend._queue_key(target_queue, "expiry"),
-            backend._queue_key(target_queue, "ready"),
-            old_dedup_key,
-            new_dedup_key,
-            backend._message_key(target_queue, message_id),
-            backend._message_index_key(),
-            backend._queue_key(source_queue, "cleanup:dead_lettered"),
+        _replay_keys(
+            backend,
+            source_queue=source_queue,
+            target_queue=target_queue,
+            audit_kind="dlq",
+            cleanup_kind="cleanup:dead_lettered",
+            message_id=message_id,
+            old_dedup_key=old_dedup_key,
+            new_dedup_key=new_dedup_key,
         ),
         (
             message_id,
@@ -645,17 +730,15 @@ def replay_expired_call(
 ) -> RedisScriptCall:
     return RedisScriptCall(
         REPLAY_EXPIRED,
-        (
-            backend._message_key(source_queue, message_id),
-            backend._queue_key(source_queue, "eq"),
-            backend._queue_key(target_queue, "stream"),
-            backend._queue_key(target_queue, "expiry"),
-            backend._queue_key(target_queue, "ready"),
-            old_dedup_key,
-            new_dedup_key,
-            backend._message_key(target_queue, message_id),
-            backend._message_index_key(),
-            backend._queue_key(source_queue, "cleanup:expired"),
+        _replay_keys(
+            backend,
+            source_queue=source_queue,
+            target_queue=target_queue,
+            audit_kind="eq",
+            cleanup_kind="cleanup:expired",
+            message_id=message_id,
+            old_dedup_key=old_dedup_key,
+            new_dedup_key=new_dedup_key,
         ),
         (
             message_id,

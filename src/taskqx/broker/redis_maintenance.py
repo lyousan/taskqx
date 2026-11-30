@@ -181,6 +181,10 @@ class RedisMaintenance:
                         now=now,
                     ).execute(broker._redis)
                 )
+                if broker._cluster_mode and cleaned > 0:
+                    await self._remove_cleaned_from_message_index(
+                        queue, message_ids, cleaned=cleaned
+                    )
                 total_cleaned += cleaned
                 remaining -= cleaned
                 if cleaned == 0 or len(message_ids) < chunk:
@@ -188,6 +192,22 @@ class RedisMaintenance:
         if total_cleaned > 0:
             await metric(broker.metrics, "cleaned_total", total_cleaned, queue=queue)
         return total_cleaned
+
+    async def _remove_cleaned_from_message_index(
+        self, queue: str, message_ids: list[str], *, cleaned: int
+    ) -> None:
+        """Two-step global index cleanup in Cluster mode after atomic terminal deletion."""
+        broker = self._broker
+        if cleaned >= len(message_ids):
+            removed = list(message_ids)
+        else:
+            removed = [
+                mid
+                for mid in message_ids
+                if not await broker._redis.exists(broker._message_key(queue, mid))
+            ]
+        if removed:
+            await broker._redis.hdel(broker._message_index_key(), *removed)
 
     async def _due_ids(
         self, queue: str, kind: str, *, now: float, limit: int
