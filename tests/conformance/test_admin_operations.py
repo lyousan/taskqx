@@ -20,57 +20,10 @@ from taskqx import (
     UnsupportedCapabilityError,
     ValidationError,
 )
-from taskqx.broker.redis_calls import redis_cluster_slot
 from taskqx.types import utc_now
+from tests.support import CrossSlotEnforcingProxy, cleanup_redis_namespaces
 
 Broker = SQLiteBroker | RedisBroker
-
-
-class _CrossSlotEnforcingProxy:
-    """Proxy enforcing Redis Cluster single-slot rules on multi-key commands."""
-
-    def __init__(self, client: Any) -> None:
-        self._client = client
-
-    @staticmethod
-    def _assert_single_slot(command: str, keys: tuple[Any, ...]) -> None:
-        if len(keys) <= 1:
-            return
-        slots = {redis_cluster_slot(str(key)) for key in keys}
-        if len(slots) > 1:
-            from redis.exceptions import ResponseError
-
-            raise ResponseError(
-                f"CROSSSLOT Keys in request don't hash to the same slot ({command}): {keys!r}"
-            )
-
-    async def eval(self, script: str, numkeys: int, *keys_and_args: Any) -> Any:
-        self._assert_single_slot("EVAL", keys_and_args[:numkeys])
-        return await self._client.eval(script, numkeys, *keys_and_args)
-
-    async def evalsha(self, sha: str, numkeys: int, *keys_and_args: Any) -> Any:
-        self._assert_single_slot("EVALSHA", keys_and_args[:numkeys])
-        return await self._client.evalsha(sha, numkeys, *keys_and_args)
-
-    async def mget(self, keys: Any, *args: Any) -> Any:
-        all_keys = tuple(keys) + tuple(args)
-        self._assert_single_slot("MGET", all_keys)
-        return await self._client.mget(keys, *args)
-
-    async def exists(self, *keys: Any) -> Any:
-        self._assert_single_slot("EXISTS", keys)
-        return await self._client.exists(*keys)
-
-    async def unlink(self, *keys: Any) -> Any:
-        self._assert_single_slot("UNLINK", keys)
-        return await self._client.unlink(*keys)
-
-    async def delete(self, *keys: Any) -> Any:
-        self._assert_single_slot("DEL", keys)
-        return await self._client.delete(*keys)
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._client, name)
 
 
 @pytest.fixture(
@@ -102,7 +55,7 @@ async def broker(
     raw = redis_async.Redis.from_url("redis://127.0.0.1:6379/2", decode_responses=True)
     if request.param == "redis-cluster":
         redis_instance = RedisBroker(
-            _CrossSlotEnforcingProxy(raw),
+            CrossSlotEnforcingProxy(raw),
             namespace=namespace,
             cluster_mode=True,
             auto_cleanup=cleanup_cfg,
@@ -120,16 +73,7 @@ async def broker(
         yield redis_instance
     finally:
         await redis_instance.close()
-        cleanup = redis_async.Redis.from_url(
-            "redis://127.0.0.1:6379/2", decode_responses=True
-        )
-        try:
-            for pattern in (f"{namespace}:*", f"{{{namespace}:queue:*}}:*"):
-                keys = [key async for key in cleanup.scan_iter(match=pattern)]
-                if keys:
-                    await cleanup.unlink(*keys)
-        finally:
-            await cleanup.aclose()
+        await cleanup_redis_namespaces([namespace])
 
 
 @pytest.mark.asyncio
@@ -592,7 +536,7 @@ async def test_batch_replay_clears_cleanup_at_so_overdue_cleanup_never_deletes_r
 @pytest.mark.asyncio
 @pytest.mark.redis
 async def test_redis_batch_replay_clears_cleanup_at_and_zset() -> None:
-    redis_async = pytest.importorskip("redis.asyncio")
+    pytest.importorskip("redis.asyncio")
     namespace = f"taskqx-batch-replay-clean-{uuid4()}"
     broker = RedisBroker.from_url(
         namespace=namespace,
@@ -639,12 +583,4 @@ async def test_redis_batch_replay_clears_cleanup_at_and_zset() -> None:
         assert (await broker.check_consistency("jobs")).consistent
     finally:
         await broker.close()
-        cleanup = redis_async.Redis.from_url(
-            "redis://127.0.0.1:6379/2", decode_responses=True
-        )
-        try:
-            keys = [key async for key in cleanup.scan_iter(match=f"{namespace}:*")]
-            if keys:
-                await cleanup.unlink(*keys)
-        finally:
-            await cleanup.aclose()
+        await cleanup_redis_namespaces([namespace])

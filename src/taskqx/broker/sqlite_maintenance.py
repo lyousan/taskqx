@@ -42,6 +42,26 @@ class SQLiteMaintenance:
     def __init__(self, broker: SQLiteBroker) -> None:
         self._broker = broker
         self._last_inline_cleanup: dict[str, float] = {}
+        self._last_inline_maintenance: dict[str, float] = {}
+
+    def should_run_inline_maintenance(self, queue: str | None) -> bool:
+        """Return True when inline claim-path maintenance is enabled and due for ``queue``."""
+        if queue is None:
+            return True
+        if not self._broker._inline_maintenance_enabled(queue):
+            return False
+        interval = self._broker._inline_maintenance_interval_seconds(queue)
+        if interval <= 0:
+            return True
+        last_run = self._last_inline_maintenance.get(queue)
+        if last_run is None:
+            return True
+        return (time.monotonic() - last_run) >= interval
+
+    def mark_inline_maintenance_ran(self, queue: str | None) -> None:
+        """Record completion timestamp for per-queue inline maintenance throttling."""
+        if queue is not None:
+            self._last_inline_maintenance[queue] = time.monotonic()
 
     def should_run_inline_cleanup(self, queue: str | None) -> bool:
         """Throttle inline claim-path cleanup using monotonic interval."""
@@ -74,6 +94,7 @@ class SQLiteMaintenance:
             except Exception:
                 await cursor.execute("ROLLBACK")
                 raise
+        self.mark_inline_maintenance_ran(queue)
         await broker._emit_maintenance_events(events)
         for item_queue, cleaned in cleaned_counts.items():
             if cleaned > 0:

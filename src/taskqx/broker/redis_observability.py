@@ -150,7 +150,7 @@ class RedisObservability:
     ) -> None:
         broker = self._broker
         has_event_subscribers = bool(
-            broker.event_sink is not None or broker.middleware._hooks.get("event")
+            broker.event_sink is not None or broker.middleware.has_hooks("event")
         )
         if not has_event_subscribers and broker.metrics is None:
             return

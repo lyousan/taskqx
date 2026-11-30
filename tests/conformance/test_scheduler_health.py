@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from collections.abc import AsyncIterator
 from datetime import timedelta
 from pathlib import Path
 from uuid import uuid4
 
+import aiosqlite
 import pytest
 
 from taskqx import RedisBroker, SQLiteBroker, ValidationError
@@ -121,6 +123,7 @@ async def test_sqlite_scheduler_stale_detection_with_clock_and_readonly_probe(
         assert {c.name: c for c in err.checks}["scheduler"].status == "error"
 
     before = database.read_bytes()
+    os.chmod(database, 0o444)
     reader = SQLiteBroker(
         database,
         clock=lambda: now[0],
@@ -129,9 +132,9 @@ async def test_sqlite_scheduler_stale_detection_with_clock_and_readonly_probe(
     try:
         readonly_report = await reader.health_check()
         assert {c.name: c for c in readonly_report.checks}["scheduler"].status == "warning"
-        assert reader._connection is None
     finally:
         await reader.close()
+        os.chmod(database, 0o644)
     assert database.read_bytes() == before
 
 
@@ -178,9 +181,8 @@ async def test_scheduler_tick_emits_duration_metric_and_handles_corrupt_metadata
             self.observations.append((name, value))
 
     metrics = Recorder()
-    async with SQLiteBroker(
-        tmp_path / "sched-metrics.db", metrics=metrics
-    ) as broker:
+    db_path = tmp_path / "sched-metrics.db"
+    async with SQLiteBroker(db_path, metrics=metrics) as broker:
         await broker.submit(queue="jobs", payload={"id": 1})
         assert await broker.scheduler(instance_id="sched-metrics").tick() == 0
         assert ("scheduler_ticks_total", 1) in metrics.increments
@@ -189,11 +191,11 @@ async def test_scheduler_tick_emits_duration_metric_and_handles_corrupt_metadata
         ]
         assert len(durations) == 1 and isinstance(durations[0], float) and durations[0] >= 0.0
 
-        assert broker._connection is not None
-        await broker._connection.execute(
-            "UPDATE scheduler_heartbeats SET last_tick_at='not-a-float' WHERE id=1"
-        )
-        await broker._connection.commit()
+        async with aiosqlite.connect(db_path) as conn:
+            await conn.execute(
+                "UPDATE scheduler_heartbeats SET last_tick_at='not-a-float' WHERE id=1"
+            )
+            await conn.commit()
         corrupt_report = await broker.health_check()
         assert not corrupt_report.healthy
         assert {c.name: c for c in corrupt_report.checks}["scheduler"].status == "error"

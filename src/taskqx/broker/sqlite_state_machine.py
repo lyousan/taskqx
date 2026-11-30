@@ -53,18 +53,21 @@ class SQLiteStateMachine:
         updated: aiosqlite.Row | None = None
         delivery_id = token = ""
         lease_until = now
+        run_inline_maintenance = broker._maintenance.should_run_inline_maintenance(queue)
         async with broker._lock:
+            broker._ensure_open()
             assert broker._connection is not None
             cursor = await broker._connection.cursor()
             await cursor.execute("BEGIN IMMEDIATE")
             try:
-                (
-                    _,
-                    maintenance_events,
-                    cleaned_counts,
-                ) = await broker._maintenance.maintain_detail(
-                    cursor, now, queue, inline=True
-                )
+                if run_inline_maintenance:
+                    (
+                        _,
+                        maintenance_events,
+                        cleaned_counts,
+                    ) = await broker._maintenance.maintain_detail(
+                        cursor, now, queue, inline=True
+                    )
                 paused_row = await (
                     await cursor.execute(
                         "SELECT paused FROM queue_controls WHERE queue=?",
@@ -89,6 +92,8 @@ class SQLiteStateMachine:
             except Exception:
                 await cursor.execute("ROLLBACK")
                 raise
+        if run_inline_maintenance:
+            broker._maintenance.mark_inline_maintenance_ran(queue)
         await broker._emit_maintenance_events(maintenance_events)
         for item_queue, cleaned in cleaned_counts.items():
             if cleaned > 0:
@@ -340,6 +345,7 @@ class SQLiteStateMachine:
         now = broker._now()
         expired_event: _MaintenanceEvent | None = None
         async with broker._lock:
+            broker._ensure_open()
             assert broker._connection is not None
             cursor = await broker._connection.cursor()
             await cursor.execute("BEGIN IMMEDIATE")
@@ -401,6 +407,7 @@ class SQLiteStateMachine:
         cleaned_immediately = False
         lease_lost_message: str | None = None
         async with broker._lock:
+            broker._ensure_open()
             assert broker._connection is not None
             cursor = await broker._connection.cursor()
             await cursor.execute("BEGIN IMMEDIATE")
@@ -648,6 +655,7 @@ class SQLiteStateMachine:
         await broker.start()
         now = broker._now()
         async with broker._lock:
+            broker._ensure_open()
             assert broker._connection is not None
             cursor = await broker._connection.cursor()
             await cursor.execute("BEGIN IMMEDIATE")

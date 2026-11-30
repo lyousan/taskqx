@@ -8,7 +8,7 @@ import signal
 from collections.abc import AsyncIterator, Callable
 from datetime import timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, cast
 from uuid import uuid4
 
 import pytest
@@ -26,51 +26,16 @@ from taskqx import (
     RedisBroker,
     RetryPolicy,
     SQLiteBroker,
+    TaskBroker,
+    TaskConsumer,
+    TaskDelivery,
     TaskMessage,
     TaskWorker,
     ValidationError,
 )
-from taskqx.broker.redis_calls import redis_cluster_slot
+from tests.support import CrossSlotEnforcingProxy, cleanup_redis_namespaces
 
 Broker = SQLiteBroker | RedisBroker
-
-
-class _CrossSlotEnforcingProxy:
-    """Proxy enforcing Redis Cluster single-slot rules on multi-key commands."""
-
-    def __init__(self, client: Any) -> None:
-        self._client = client
-
-    @staticmethod
-    def _assert_single_slot(command: str, keys: tuple[Any, ...]) -> None:
-        if len(keys) <= 1:
-            return
-        slots = {redis_cluster_slot(str(key)) for key in keys}
-        if len(slots) > 1:
-            from redis.exceptions import ResponseError
-
-            raise ResponseError(
-                f"CROSSSLOT Keys in request don't hash to the same slot ({command}): {keys!r}"
-            )
-
-    async def eval(self, script: str, numkeys: int, *keys_and_args: Any) -> Any:
-        self._assert_single_slot("EVAL", keys_and_args[:numkeys])
-        return await self._client.eval(script, numkeys, *keys_and_args)
-
-    async def evalsha(self, sha: str, numkeys: int, *keys_and_args: Any) -> Any:
-        self._assert_single_slot("EVALSHA", keys_and_args[:numkeys])
-        return await self._client.evalsha(sha, numkeys, *keys_and_args)
-
-    async def xreadgroup(
-        self, groupname: str, consumername: str, streams: dict[Any, Any], *args: Any, **kwargs: Any
-    ) -> Any:
-        self._assert_single_slot("XREADGROUP", tuple(streams.keys()))
-        return await self._client.xreadgroup(
-            groupname, consumername, streams, *args, **kwargs
-        )
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._client, name)
 
 
 @pytest.fixture(
@@ -112,7 +77,7 @@ async def make_broker(
             "redis://127.0.0.1:6379/2", decode_responses=True
         )
         if backend == "redis-cluster":
-            client = _CrossSlotEnforcingProxy(client)
+            client = CrossSlotEnforcingProxy(client)
             kwargs.setdefault("cluster_mode", True)
         instance = RedisBroker(
             client, namespace=namespace, pending_recovery_seconds=0.0, **kwargs
@@ -125,21 +90,7 @@ async def make_broker(
     finally:
         for instance in created:
             await instance.close()
-        if namespaces:
-            redis_async = pytest.importorskip("redis.asyncio")
-            cleanup = redis_async.Redis.from_url(
-                "redis://127.0.0.1:6379/2", decode_responses=True
-            )
-            try:
-                for ns in namespaces:
-                    for pattern in (f"{ns}:*", f"{{{ns}:queue:*}}:*"):
-                        keys = [
-                            key async for key in cleanup.scan_iter(match=pattern)
-                        ]
-                        if keys:
-                            await cleanup.unlink(*keys)
-            finally:
-                await cleanup.aclose()
+        await cleanup_redis_namespaces(namespaces)
 
 
 async def _wait_acked(broker: Broker, queue: str, expected: int, *, timeout: float = 3.0) -> None:
@@ -840,8 +791,11 @@ async def test_multi_queue_isolates_transient_claim_faults_and_exits_on_broker_c
         flaky_failures = 3
         original_consumer = broker.consumer
 
+        class _SingleShotConsumer(TaskConsumer, Protocol):
+            async def _claim_once(self) -> TaskDelivery | None: ...
+
         class _SingleQueueFaultyConsumer:
-            def __init__(self, inner: Any, queue: str) -> None:
+            def __init__(self, inner: TaskConsumer, queue: str) -> None:
                 self._inner = inner
                 self._queue = queue
 
@@ -851,20 +805,21 @@ async def test_multi_queue_isolates_transient_claim_faults_and_exits_on_broker_c
             async def close(self) -> None:
                 await self._inner.close()
 
-            def __aiter__(self) -> Any:
+            def __aiter__(self) -> AsyncIterator[TaskDelivery]:
                 return self
 
-            async def __anext__(self) -> Any:
+            async def __anext__(self) -> TaskDelivery:
                 return await self._inner.__anext__()
 
-            async def _claim_once(self) -> Any:
+            async def _claim_once(self) -> TaskDelivery | None:
                 nonlocal flaky_failures
                 if self._queue == "flaky" and flaky_failures > 0:
                     flaky_failures -= 1
                     raise ConnectionError("flaky queue blip")
-                return await self._inner._claim_once()
+                claim_once = cast(_SingleShotConsumer, self._inner)._claim_once
+                return await claim_once()
 
-            def __getattr__(self, name: str) -> Any:
+            def __getattr__(self, name: str) -> object:
                 return getattr(self._inner, name)
 
         class _SelectiveFaultyBrokerProxy:
@@ -877,16 +832,16 @@ async def test_multi_queue_isolates_transient_claim_faults_and_exits_on_broker_c
                 *,
                 consumer_id: str | None = None,
                 options: ConsumerOptions | None = None,
-            ) -> Any:
+            ) -> TaskConsumer:
                 return _SingleQueueFaultyConsumer(
                     original_consumer(queue, consumer_id=consumer_id, options=options),
                     queue,
                 )
 
-            def __getattr__(self, name: str) -> Any:
+            def __getattr__(self, name: str) -> object:
                 return getattr(self._inner, name)
 
-        proxy: Any = _SelectiveFaultyBrokerProxy(broker)
+        proxy = cast(TaskBroker, _SelectiveFaultyBrokerProxy(broker))
         seen: list[str] = []
         healthy_done = asyncio.Event()
         all_done = asyncio.Event()
@@ -926,41 +881,27 @@ async def test_multi_queue_isolates_transient_claim_faults_and_exits_on_broker_c
         assert len(claim_warnings) == 3
         assert all(r.__dict__.get("queue") == "flaky" for r in claim_warnings)
 
-        # BrokerClosedError during multi-queue claim exits run() immediately.
-        class _ClosedConsumer:
-            async def start(self) -> None:
-                pass
-
-            async def close(self) -> None:
-                pass
-
-            def __aiter__(self) -> Any:
-                return self
-
-            async def __anext__(self) -> Any:
-                raise BrokerClosedError("closed")
-
-            async def _claim_once(self) -> Any:
-                raise BrokerClosedError("closed")
-
-        class _ClosedBrokerProxy:
-            def __init__(self, inner: Broker) -> None:
-                self._inner = inner
-
-            def consumer(self, *_args: Any, **_kwargs: Any) -> Any:
-                return _ClosedConsumer()
-
-            def __getattr__(self, name: str) -> Any:
-                return getattr(self._inner, name)
-
-        closed_worker = TaskWorker(
-            _ClosedBrokerProxy(broker),  # type: ignore[arg-type]
+        # BrokerClosedError during multi-queue run exits run() immediately.
+        closed_broker = make_broker()
+        await closed_broker.start()
+        closed_worker = closed_broker.worker(
             ["flaky", "healthy"],
             handler,
             concurrency=1,
+            options=ConsumerOptions(poll_interval=0.002),
         )
-        with pytest.raises(BrokerClosedError):
-            await asyncio.wait_for(closed_worker.run(), timeout=1.0)
+        closed_runner = asyncio.create_task(closed_worker.run())
+        try:
+            await asyncio.sleep(0.02)
+            await closed_broker.close()
+            with pytest.raises(BrokerClosedError):
+                await asyncio.wait_for(closed_runner, timeout=1.0)
+        finally:
+            if not closed_runner.done():
+                closed_runner.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await closed_runner
+            await closed_broker.close()
 
 
 @pytest.mark.asyncio

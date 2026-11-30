@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from uuid import uuid4
 
 import pytest
@@ -20,8 +22,10 @@ from taskqx import (
     HandleContext,
     HandleNext,
     HandlerTimeoutError,
+    MetricsSink,
     Middleware,
     PayloadDecodingError,
+    QueueConfig,
     RedisBroker,
     RejectMessage,
     RetryableError,
@@ -30,6 +34,7 @@ from taskqx import (
     SubmitInterceptor,
     SubmitRequest,
     TaskBroker,
+    TaskConsumer,
     TaskDelivery,
     TaskMessage,
     TaskWorker,
@@ -49,7 +54,8 @@ async def _open_broker(
     tmp_path: Path,
     *,
     middleware: Middleware | None = None,
-    metrics: Any = None,
+    metrics: MetricsSink | None = None,
+    queues: dict[str, QueueConfig] | None = None,
 ) -> tuple[Broker, str | None]:
     broker: Broker
     if backend == "sqlite":
@@ -57,6 +63,7 @@ async def _open_broker(
             tmp_path / f"interceptors-{uuid4()}.db",
             middleware=middleware,
             metrics=metrics,
+            queues=queues,
         )
         await broker.start()
         return broker, None
@@ -67,6 +74,7 @@ async def _open_broker(
         namespace=namespace,
         middleware=middleware,
         metrics=metrics,
+        queues=queues,
         pending_recovery_seconds=0.0,
     )
     await broker.start()
@@ -721,6 +729,10 @@ async def test_interceptor_validation_constructor_and_worker_registration(
         Middleware(around_handle=[123])  # type: ignore[list-item]
 
     mw = Middleware()
+    assert mw.has_hooks("event") is False
+    mw.add("event", lambda _evt: None)
+    assert mw.has_hooks("event") is True
+    assert mw.has_hooks("before_submit") is False
     with pytest.raises(ValidationError):
         mw.add_submit_interceptor("bad")  # type: ignore[arg-type]
     with pytest.raises(ValidationError):
@@ -783,7 +795,7 @@ async def test_interceptor_validation_constructor_and_worker_registration(
 
         events: list[str] = []
 
-        def sync_wrapper(ctx: HandleContext, call_next: HandleNext) -> Any:
+        def sync_wrapper(ctx: HandleContext, call_next: HandleNext) -> Awaitable[None]:
             events.append(f"sync:{ctx.queue}")
             return call_next()
 
@@ -855,11 +867,11 @@ async def test_worker_handles_minimal_broker_without_middleware_attribute(
                 *,
                 consumer_id: str | None = None,
                 options: ConsumerOptions | None = None,
-            ) -> Any:
+            ) -> TaskConsumer:
                 return inner.consumer(queue, consumer_id=consumer_id, options=options)
 
-        proxy: TaskBroker = _MinimalBroker()  # type: ignore[assignment]
-        seen: list[Any] = []
+        proxy = cast(TaskBroker, _MinimalBroker())
+        seen: list[dict[str, Any]] = []
 
         async def handler(msg: TaskMessage) -> None:
             seen.append(msg.payload)
@@ -881,3 +893,168 @@ async def test_worker_handles_minimal_broker_without_middleware_attribute(
         finally:
             await worker.close()
         assert seen == [{"ok": True}]
+
+
+@pytest.mark.asyncio
+async def test_submit_interceptor_restricts_updates_to_metadata_only(
+    backend_name: str,
+    tmp_path: Path,
+) -> None:
+    base_expires = datetime(2030, 1, 1, tzinfo=timezone.utc)
+    base_request = SubmitRequest(
+        queue="jobs",
+        payload={"ok": True},
+        metadata={"caller": "v1"},
+        dedup_key="dk",
+        dedup_scope="ds",
+        dedup_ttl=timedelta(seconds=60),
+        expires_at=base_expires,
+        max_attempts=3,
+        workflow_id="wf-1",
+        parent_id="p-1",
+        delay=timedelta(seconds=1),
+        payload_type=None,
+        payload_schema_name="custom.Schema",
+        payload_schema_version="1",
+        priority=0,
+        rate_limit_key="rl-1",
+    )
+
+    forbidden_changes: list[tuple[str, dict[str, Any]]] = [
+        ("queue", {"queue": "other"}),
+        ("payload", {"payload": {"ok": False}}),
+        ("dedup_key", {"dedup_key": "dk-2"}),
+        ("dedup_scope", {"dedup_scope": "ds-2"}),
+        ("dedup_ttl", {"dedup_ttl": timedelta(seconds=120)}),
+        ("expires_at", {"expires_at": base_expires + timedelta(minutes=1)}),
+        ("expires_at", {"expires_at": base_expires.replace(tzinfo=None)}),
+        ("max_attempts", {"max_attempts": 5}),
+        ("workflow_id", {"workflow_id": "wf-2"}),
+        ("parent_id", {"parent_id": "p-2"}),
+        ("delay", {"delay": timedelta(seconds=5)}),
+        ("payload_type", {"payload_type": _JobPayload}),
+        ("payload_schema_name", {"payload_schema_name": "other.Schema"}),
+        ("payload_schema_version", {"payload_schema_version": "2"}),
+        ("priority", {"priority": 10}),
+        ("priority", {"priority": False}),
+        ("rate_limit_key", {"rate_limit_key": "rl-2"}),
+    ]
+
+    for field_name, overrides in forbidden_changes:
+        def _mutate(req: SubmitRequest, *, kw: dict[str, Any] = overrides) -> SubmitRequest:
+            return replace(req, **kw)
+
+        mw = Middleware(submit_interceptors=[_mutate])
+        with pytest.raises(ValidationError, match=field_name):
+            await mw.apply_submit_interceptors(base_request)
+
+    # Verify end-to-end rejection through SQLiteBroker & RedisBroker leaves queue empty.
+    broker_mw = Middleware(
+        submit_interceptors=[lambda req: replace(req, priority=req.priority + 1)]
+    )
+    broker, namespace = await _open_broker(backend_name, tmp_path, middleware=broker_mw)
+    try:
+        with pytest.raises(ValidationError, match="priority"):
+            await broker.submit(queue="jobs", payload={"n": 1})
+        assert (await broker.inspect("jobs")).submitted_total == 0
+    finally:
+        await _close_broker(broker, namespace)
+
+
+@pytest.mark.asyncio
+async def test_submit_interceptor_runs_after_parameter_validation_and_before_serialization(
+    backend_name: str,
+    tmp_path: Path,
+) -> None:
+    calls = 0
+    middleware = Middleware()
+
+    def enrich(request: SubmitRequest) -> SubmitRequest:
+        nonlocal calls
+        calls += 1
+        return replace(request, metadata={**(request.metadata or {}), "enriched": True})
+
+    middleware.add_submit_interceptor(enrich)
+
+    broker, namespace = await _open_broker(
+        backend_name,
+        tmp_path,
+        middleware=middleware,
+        queues={"capped": QueueConfig(max_payload_bytes=16)},
+    )
+    try:
+        invalid_requests: list[SubmitRequest] = [
+            SubmitRequest(queue="bad queue", payload={"x": 1}),
+            SubmitRequest(queue="jobs", payload={"x": 1}, priority=True),  # type: ignore[arg-type]
+            SubmitRequest(queue="jobs", payload={"x": 1}, rate_limit_key=""),
+            SubmitRequest(queue="jobs", payload={"x": 1}, delay=timedelta(seconds=-1)),
+            SubmitRequest(
+                queue="jobs",
+                payload={"x": 1},
+                expires_at=datetime(2030, 1, 1),  # noqa: DTZ001
+            ),
+            SubmitRequest(
+                queue="jobs",
+                payload={"x": 1},
+                dedup_key="k",
+                dedup_scope="s",
+                dedup_ttl=timedelta(0),
+            ),
+            SubmitRequest(queue="jobs", payload={"x": 1}, dedup_key="only-key"),
+            SubmitRequest(queue="jobs", payload={"x": 1}, max_attempts=0),
+            SubmitRequest(queue="capped", payload={"text": "exceeds-16-bytes-limit"}),
+            SubmitRequest(queue="jobs", payload={"bad": object()}),
+            SubmitRequest(
+                queue="jobs",
+                payload={"wrong": 1},
+                payload_type=_JobPayload,
+            ),
+            SubmitRequest(
+                queue="jobs",
+                payload={"x": 1},
+                metadata="not-a-mapping",  # type: ignore[arg-type]
+            ),
+            SubmitRequest(
+                queue="jobs",
+                payload={"x": 1},
+                metadata={"bad": object()},
+            ),
+        ]
+
+        for bad_req in invalid_requests:
+            with pytest.raises(ValidationError):
+                await broker.submit(bad_req)
+        assert calls == 0
+
+        # Atomic batch validates all items before running submit interceptors on any item.
+        with pytest.raises(ValidationError):
+            await broker.submit_many(
+                [
+                    SubmitRequest(queue="jobs", payload={"ok": True}),
+                    SubmitRequest(queue="jobs", payload={"ok": True}, max_attempts=0),
+                ],
+                atomic=True,
+            )
+        assert calls == 0
+        assert (await broker.inspect("jobs")).submitted_total == 0
+
+        # Non-atomic batch skips interceptors on invalid items and runs them on valid items.
+        mixed = await broker.submit_many(
+            [
+                SubmitRequest(queue="jobs", payload={"ok": 1}),
+                SubmitRequest(queue="jobs", payload={"ok": 2}, priority=False),  # type: ignore[arg-type]
+                SubmitRequest(queue="jobs", payload={"ok": 3}),
+            ],
+            atomic=False,
+        )
+        assert calls == 2
+        assert mixed[0].accepted and mixed[0].result is not None
+        assert isinstance(mixed[1].error, ValidationError)
+        assert mixed[2].accepted and mixed[2].result is not None
+
+        persisted0 = await broker.inspect_message(mixed[0].result.message_id)
+        persisted2 = await broker.inspect_message(mixed[2].result.message_id)
+        assert persisted0 is not None and persisted0.metadata == {"enriched": True}
+        assert persisted2 is not None and persisted2.metadata == {"enriched": True}
+    finally:
+        await _close_broker(broker, namespace)
