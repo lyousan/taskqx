@@ -115,11 +115,16 @@ class SQLiteConsumer(AbstractAsyncContextManager["SQLiteConsumer"]):
     def __aiter__(self) -> AsyncIterator[SQLiteDelivery]:
         return self
 
+    async def _claim_once(self) -> SQLiteDelivery | None:
+        if self._closed:
+            raise StopAsyncIteration
+        return await self._broker._claim(
+            self.queue, self.consumer_id, self.options.lease_seconds
+        )
+
     async def __anext__(self) -> SQLiteDelivery:
         while not self._closed:
-            delivery = await self._broker._claim(
-                self.queue, self.consumer_id, self.options.lease_seconds
-            )
+            delivery = await self._claim_once()
             if delivery is not None:
                 return delivery
             if self._closed:

@@ -907,3 +907,170 @@ async def test_shared_reader_respects_paused_queue_before_and_during_blocking_re
                 await cleanup.unlink(*keys)
         finally:
             await cleanup.aclose()
+
+
+@pytest.mark.asyncio
+async def test_redis_multi_queue_worker_does_not_busy_spin_on_immediate_empty_fake_xreadgroup() -> None:
+    fake = _ImmediateEmptyFakeRedis()
+    broker = RedisBroker(
+        fake,
+        namespace=f"fake-mq-{uuid4()}",
+        inline_maintenance=False,
+        blocking_read_timeout=timedelta(seconds=5),
+    )
+
+    async def noop(_msg: TaskMessage) -> None:
+        pass
+
+    worker = broker.worker(
+        ["q1", "q2"],
+        noop,
+        concurrency=4,
+        options=ConsumerOptions(poll_interval=0.03),
+    )
+    await worker.start()
+    await asyncio.sleep(0.15)
+    await asyncio.wait_for(worker.close(), timeout=0.5)
+    assert fake.xreadgroup_calls <= 24
+
+
+@pytest.mark.asyncio
+@pytest.mark.redis
+async def test_redis_multi_queue_worker_shares_readers_wakes_on_submit_and_closes_fast(
+    counted_redis_broker: tuple[RedisBroker, _CommandCountingProxy, str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _, proxy, namespace = counted_redis_broker
+    decoupled = RedisBroker(
+        proxy,
+        namespace=namespace,
+        pending_recovery_seconds=0.0,
+        inline_maintenance=False,
+        blocking_read_timeout=timedelta(seconds=5),
+    )
+    await decoupled.start()
+
+    woke = asyncio.Event()
+    handled: list[tuple[str, int]] = []
+
+    async def handler(msg: TaskMessage) -> None:
+        handled.append((msg.queue, int(msg.payload["idx"])))
+        if msg.queue == "q3" and msg.payload.get("wake"):
+            woke.set()
+
+    proxy.reset_counts()
+    worker = decoupled.worker(
+        ["q1", "q2", "q3"],
+        handler,
+        concurrency=4,
+        options=ConsumerOptions(poll_interval=0.002),
+    )
+    await worker.start()
+    try:
+        # 1. Idle across 3 queues: shared blocking readers avoid blind polling.
+        await asyncio.sleep(0.15)
+        assert proxy.counts.get("xreadgroup", 0) <= 6
+
+        # 2. Submit to lowest-priority queue while idle wakes immediately (< 0.5s).
+        t0 = time.monotonic()
+        await decoupled.submit(queue="q3", payload={"idx": 1, "wake": True})
+        await asyncio.wait_for(woke.wait(), timeout=1.0)
+        assert time.monotonic() - t0 < 0.5
+        assert handled == [("q3", 1)]
+
+        # 3. Close while all 3 readers are blocked in long XREADGROUP finishes immediately.
+        await asyncio.sleep(0.03)
+        close_t0 = time.monotonic()
+        await asyncio.wait_for(worker.close(), timeout=0.5)
+        assert time.monotonic() - close_t0 < 0.15
+    finally:
+        await asyncio.wait_for(worker.close(), timeout=0.5)
+
+    # 4. Per-queue xreadgroup disconnect isolates faulty queue while healthy queue continues.
+    original_xreadgroup = proxy.xreadgroup
+    q1_stream = decoupled._queue_key("flaky-q1", "stream")
+    failures_remaining = 2
+
+    async def flaky_q1_xreadgroup(
+        groupname: str,
+        consumername: str,
+        streams: dict[Any, Any],
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        nonlocal failures_remaining
+        if q1_stream in streams and failures_remaining > 0:
+            failures_remaining -= 1
+            raise ConnectionError("transient flaky-q1 stream blip")
+        return await original_xreadgroup(
+            groupname, consumername, streams, *args, **kwargs
+        )
+
+    proxy.xreadgroup = flaky_q1_xreadgroup  # type: ignore[method-assign]
+    q2_done = asyncio.Event()
+    all_done = asyncio.Event()
+    seen_queues: list[str] = []
+
+    async def disconnect_handler(msg: TaskMessage) -> None:
+        seen_queues.append(msg.queue)
+        if msg.queue == "healthy-q2":
+            q2_done.set()
+        if len(seen_queues) == 2:
+            all_done.set()
+
+    caplog.set_level(logging.WARNING, logger="taskqx.worker")
+    resilient_worker = decoupled.worker(
+        ["flaky-q1", "healthy-q2"],
+        disconnect_handler,
+        concurrency=2,
+        options=ConsumerOptions(poll_interval=0.002),
+    )
+    await decoupled.submit(queue="flaky-q1", payload={"ok": 1})
+    await decoupled.submit(queue="healthy-q2", payload={"ok": 2})
+    try:
+        await resilient_worker.start()
+        await asyncio.wait_for(q2_done.wait(), timeout=0.5)
+        await asyncio.wait_for(all_done.wait(), timeout=2.0)
+    finally:
+        proxy.xreadgroup = original_xreadgroup  # type: ignore[method-assign]
+        await asyncio.wait_for(resilient_worker.close(), timeout=1.0)
+
+    assert set(seen_queues) == {"flaky-q1", "healthy-q2"}
+    assert any(
+        r.name == "taskqx.worker"
+        and r.levelno == logging.WARNING
+        and r.__dict__.get("action") == "claim"
+        and r.__dict__.get("queue") == "flaky-q1"
+        for r in caplog.records
+    )
+
+    # 5. Calling broker.close() while multi-queue worker is blocked exits with BrokerClosedError.
+    close_ns = f"{namespace}-mq-close"
+    closing_broker = RedisBroker.from_url(
+        namespace=close_ns,
+        inline_maintenance=False,
+        blocking_read_timeout=timedelta(seconds=5),
+    )
+    await closing_broker.start()
+
+    async def noop(_msg: TaskMessage) -> None:
+        pass
+
+    try:
+        closing_worker = closing_broker.worker(["cq1", "cq2"], noop, concurrency=2)
+        runner = asyncio.create_task(closing_worker.run())
+        await asyncio.sleep(0.03)
+        await asyncio.wait_for(closing_broker.close(), timeout=0.5)
+        with pytest.raises(BrokerClosedError):
+            await asyncio.wait_for(runner, timeout=0.5)
+    finally:
+        from redis.asyncio import Redis
+
+        cleanup = Redis.from_url("redis://127.0.0.1:6379/2", decode_responses=True)
+        try:
+            keys = [key async for key in cleanup.scan_iter(match=f"{close_ns}:*")]
+            if keys:
+                await cleanup.unlink(*keys)
+        finally:
+            await cleanup.aclose()
+        await closing_broker.close()
