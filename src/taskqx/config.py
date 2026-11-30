@@ -140,6 +140,8 @@ class QueueConfig:
     auto_cleanup: AutoCleanupConfig | None = None
     handler_timeout: timedelta | float | None = None
     max_queue_size: int | None = None
+    inline_maintenance: bool | None = None
+    inline_maintenance_interval: timedelta | float | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -183,3 +185,12 @@ class QueueConfig:
             or self.max_queue_size <= 0
         ):
             raise ValidationError("QueueConfig.max_queue_size 必须为正整数")
+        if self.inline_maintenance is not None and not isinstance(
+            self.inline_maintenance, bool
+        ):
+            raise ValidationError("QueueConfig.inline_maintenance 必须为 bool 或 None")
+        normalize_duration_seconds(
+            self.inline_maintenance_interval,
+            "QueueConfig.inline_maintenance_interval",
+            allow_zero=True,
+        )

@@ -62,6 +62,13 @@ def _is_noscript_error(exc: BaseException) -> bool:
     return "NOSCRIPT" in message or "NO MATCHING SCRIPT" in message
 
 
+def is_nogroup_error(exc: BaseException) -> bool:
+    """Return True when a Redis error indicates a missing Stream or Consumer Group."""
+    if any("NOGROUP" in cls.__name__.upper() for cls in type(exc).__mro__):
+        return True
+    return "NOGROUP" in str(exc).upper()
+
+
 @dataclass(frozen=True, slots=True)
 class RedisScriptCall:
     """A fully specified Lua invocation executed via ``EVALSHA`` with ``EVAL`` fallback."""

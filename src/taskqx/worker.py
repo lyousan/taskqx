@@ -144,17 +144,33 @@ class TaskWorker:
         if self._tasks:
             return
         await self._emit_in_flight()
-        for index in range(self.concurrency):
-            consumer_id = (
-                None
-                if self._consumer_id is None
-                else f"{self._consumer_id}-{index + 1}"
-            )
-            consumer = self._broker.consumer(
-                self.queue, consumer_id=consumer_id, options=self._options
-            )
-            await consumer.start()
-            self._consumers.append(consumer)
+        scope_factory = getattr(self._broker, "_worker_reader_scope", None)
+        scope = (
+            scope_factory(self.queue, self._options)
+            if callable(scope_factory)
+            else contextlib.nullcontext()
+        )
+        with scope:
+            for index in range(self.concurrency):
+                consumer_id = (
+                    None
+                    if self._consumer_id is None
+                    else f"{self._consumer_id}-{index + 1}"
+                )
+                consumer = self._broker.consumer(
+                    self.queue, consumer_id=consumer_id, options=self._options
+                )
+                self._consumers.append(consumer)
+        try:
+            for consumer in self._consumers:
+                await consumer.start()
+        except BaseException:
+            for consumer in self._consumers:
+                with contextlib.suppress(Exception):
+                    await consumer.close()
+            self._consumers.clear()
+            raise
+        for index, consumer in enumerate(self._consumers):
             self._tasks.append(
                 asyncio.create_task(
                     self._serve(consumer), name=f"taskqx:{self.queue}:{index}"

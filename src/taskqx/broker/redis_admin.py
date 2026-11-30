@@ -199,12 +199,15 @@ class RedisAdmin:
             raise ValidationError("message_id 不能为空")
         results = [
             int(code)
-            for code in await delete_audit_batch_call(
-                self._broker,
-                queue=queue,
-                status=status,
-                message_ids=message_ids,
-            ).execute(self._broker._redis)
+            for code in await self._broker._execute_queue_script(
+                queue,
+                delete_audit_batch_call(
+                    self._broker,
+                    queue=queue,
+                    status=status,
+                    message_ids=message_ids,
+                ),
+            )
         ]
         if self._broker._cluster_mode:
             index_key = self._broker._message_index_key()
@@ -677,6 +680,7 @@ class RedisAdmin:
                 for key in batch:
                     await self._broker._redis.unlink(key)
         await self._broker._redis.srem(self._broker._queue_catalog_key(), queue)
+        self._broker._invalidate_group(queue)
         if message_ids:
             ids = list(message_ids)
             for start in range(0, len(ids), chunk_size):
@@ -878,20 +882,25 @@ class RedisAdmin:
         await self._broker._ensure_group(message.queue)
         now_ts = _timestamp(await self._broker._now())
         result = int(
-            await replay_dead_letter_call(
-                self._broker,
-                source_queue=queue,
-                target_queue=message.queue,
-                message_id=message_id,
-                envelope=self._broker._encode(message),
-                attempt="0" if reset_attempt else data["attempt"],
-                expires_at=_timestamp(message.expires_at) if message.expires_at else 0,
-                now=now_ts,
-                old_dedup_key=old_key,
-                new_dedup_key=new_key,
-                keep=keep,
-                replacement_ttl=ttl,
-            ).execute(self._broker._redis)
+            await self._broker._execute_queue_script(
+                message.queue,
+                replay_dead_letter_call(
+                    self._broker,
+                    source_queue=queue,
+                    target_queue=message.queue,
+                    message_id=message_id,
+                    envelope=self._broker._encode(message),
+                    attempt="0" if reset_attempt else data["attempt"],
+                    expires_at=_timestamp(message.expires_at)
+                    if message.expires_at
+                    else 0,
+                    now=now_ts,
+                    old_dedup_key=old_key,
+                    new_dedup_key=new_key,
+                    keep=keep,
+                    replacement_ttl=ttl,
+                ),
+            )
         )
         self._ensure_replayed(result, "未找到指定死信")
         await self._sync_replay_indexes(
@@ -966,19 +975,22 @@ class RedisAdmin:
         await self._broker._ensure_group(message.queue)
         now_ts = _timestamp(await self._broker._now())
         result = int(
-            await replay_expired_call(
-                self._broker,
-                source_queue=queue,
-                target_queue=message.queue,
-                message_id=message_id,
-                envelope=self._broker._encode(message),
-                expires_at=_timestamp(expires_at) if expires_at else 0,
-                now=now_ts,
-                old_dedup_key=old_key,
-                new_dedup_key=new_key,
-                keep=keep,
-                replacement_ttl=ttl,
-            ).execute(self._broker._redis)
+            await self._broker._execute_queue_script(
+                message.queue,
+                replay_expired_call(
+                    self._broker,
+                    source_queue=queue,
+                    target_queue=message.queue,
+                    message_id=message_id,
+                    envelope=self._broker._encode(message),
+                    expires_at=_timestamp(expires_at) if expires_at else 0,
+                    now=now_ts,
+                    old_dedup_key=old_key,
+                    new_dedup_key=new_key,
+                    keep=keep,
+                    replacement_ttl=ttl,
+                ),
+            )
         )
         self._ensure_replayed(result, "未找到指定过期消息")
         await self._sync_replay_indexes(

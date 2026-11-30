@@ -35,7 +35,32 @@ class RedisMaintenance:
     def __init__(self, broker: RedisBroker) -> None:
         self._broker = broker
         self._last_inline_cleanup: dict[str, float] = {}
+        self._last_inline_maintenance: dict[tuple[str, str], float] = {}
         self._cleanup_tasks: dict[str, asyncio.Task[None]] = {}
+
+    def should_run_inline_maintenance(self, queue: str) -> bool:
+        """Return True when inline claim-path maintenance is enabled and due for ``queue``."""
+        if not self._broker._inline_maintenance_enabled(queue):
+            return False
+        interval = self._broker._inline_maintenance_interval(queue)
+        if interval <= 0:
+            return True
+        last_run = self._last_inline_maintenance.get((self._broker._namespace, queue))
+        if last_run is None:
+            return True
+        return (time.monotonic() - last_run) >= interval
+
+    def seconds_until_inline_maintenance(self, queue: str) -> float:
+        """Return monotonic seconds remaining until the next inline maintenance pass."""
+        if not self._broker._inline_maintenance_enabled(queue):
+            return self._broker._blocking_read_timeout_seconds
+        interval = self._broker._inline_maintenance_interval(queue)
+        if interval <= 0:
+            return 0.0
+        last_run = self._last_inline_maintenance.get((self._broker._namespace, queue))
+        if last_run is None:
+            return 0.0
+        return max(0.0, interval - (time.monotonic() - last_run))
 
     async def close(self) -> None:
         """Cancel and await any pending background cleanup tasks."""
@@ -109,12 +134,15 @@ class RedisMaintenance:
         if not message_ids:
             return 0
         return int(
-            await cleanup_acked_batch_call(
-                broker,
-                queue=queue,
-                message_ids=message_ids,
-                now=now,
-            ).execute(broker._redis)
+            await broker._execute_queue_script(
+                queue,
+                cleanup_acked_batch_call(
+                    broker,
+                    queue=queue,
+                    message_ids=message_ids,
+                    now=now,
+                ),
+            )
         )
 
     async def cleanup(
@@ -173,13 +201,16 @@ class RedisMaintenance:
                 if not message_ids:
                     break
                 cleaned = int(
-                    await cleanup_terminal_call(
-                        broker,
-                        queue=queue,
-                        status=status,
-                        message_ids=message_ids,
-                        now=now,
-                    ).execute(broker._redis)
+                    await broker._execute_queue_script(
+                        queue,
+                        cleanup_terminal_call(
+                            broker,
+                            queue=queue,
+                            status=status,
+                            message_ids=message_ids,
+                            now=now,
+                        ),
+                    )
                 )
                 if broker._cluster_mode and cleaned > 0:
                     await self._remove_cleaned_from_message_index(
@@ -279,13 +310,16 @@ class RedisMaintenance:
             queue, "delayed", now=now_ts, limit=effective_batch
         )
         if delayed_ids:
-            results = await due_delayed_batch_call(
-                broker,
-                queue=queue,
-                message_ids=delayed_ids,
-                now=now_ts,
-                expired_cleanup_ttl=expired_ttl,
-            ).execute(broker._redis)
+            results = await broker._execute_queue_script(
+                queue,
+                due_delayed_batch_call(
+                    broker,
+                    queue=queue,
+                    message_ids=delayed_ids,
+                    now=now_ts,
+                    expired_cleanup_ttl=expired_ttl,
+                ),
+            )
             reclaimed += await self._emit_batch_transitions(
                 queue,
                 delayed_ids,
@@ -305,13 +339,16 @@ class RedisMaintenance:
             queue, "expiry", now=now_ts, limit=effective_batch
         )
         if expiry_ids:
-            results = await expire_batch_call(
-                broker,
-                queue=queue,
-                message_ids=expiry_ids,
-                now=now_ts,
-                expired_cleanup_ttl=expired_ttl,
-            ).execute(broker._redis)
+            results = await broker._execute_queue_script(
+                queue,
+                expire_batch_call(
+                    broker,
+                    queue=queue,
+                    message_ids=expiry_ids,
+                    now=now_ts,
+                    expired_cleanup_ttl=expired_ttl,
+                ),
+            )
             reclaimed += await self._emit_batch_transitions(
                 queue,
                 expiry_ids,
@@ -330,14 +367,17 @@ class RedisMaintenance:
             queue, "leases", now=now_ts, limit=effective_batch
         )
         if lease_ids:
-            results = await reclaim_lease_batch_call(
-                broker,
-                queue=queue,
-                message_ids=lease_ids,
-                now=now_ts,
-                expired_cleanup_ttl=expired_ttl,
-                dead_lettered_cleanup_ttl=dlq_ttl,
-            ).execute(broker._redis)
+            results = await broker._execute_queue_script(
+                queue,
+                reclaim_lease_batch_call(
+                    broker,
+                    queue=queue,
+                    message_ids=lease_ids,
+                    now=now_ts,
+                    expired_cleanup_ttl=expired_ttl,
+                    dead_lettered_cleanup_ttl=dlq_ttl,
+                ),
+            )
             reclaimed += await self._emit_batch_transitions(
                 queue,
                 lease_ids,
@@ -365,6 +405,7 @@ class RedisMaintenance:
             )
 
         if inline:
+            self._last_inline_maintenance[(broker._namespace, queue)] = time.monotonic()
             self.maybe_schedule_background_cleanup(queue)
             return reclaimed
         config = broker._auto_cleanup(queue)
@@ -374,4 +415,5 @@ class RedisMaintenance:
         reclaimed += await self._prune_retention(
             queue, now=now_ts, limit=min(config.batch_size, effective_batch)
         )
+        self._last_inline_maintenance[(broker._namespace, queue)] = time.monotonic()
         return reclaimed
