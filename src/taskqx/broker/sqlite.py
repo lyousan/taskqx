@@ -35,6 +35,7 @@ from ..submission import (
 from ..submission.sqlite import SQLiteSubmissionStore as _SQLiteSubmissionStore
 from ..types import (
     BatchSubmitItemResult,
+    CancelResult,
     ConsumerOptions,
     FinishOutcome,
     MessageState,
@@ -863,6 +864,13 @@ class SQLiteBroker:
 
         return await self._maintenance.cleanup(queue, limit=limit)
 
+    async def cancel_message(
+        self, message_id: str, *, reason: str | None = None
+    ) -> CancelResult:
+        """原子撤销处于 READY 或 DELAYED 状态的消息，绝不干扰在途或终态消息。"""
+
+        return await self._state_machine.cancel_message(message_id, reason=reason)
+
     async def _finish(
         self,
         delivery: SQLiteDelivery,
@@ -1319,6 +1327,14 @@ class SQLiteBroker:
                     "leased_without_lease",
                     "SELECT id FROM messages WHERE queue=? AND status='leased' AND (lease_until IS NULL OR delivery_id IS NULL OR lease_token IS NULL)",
                 ),
+                (
+                    "cancelled_with_active_state",
+                    (
+                        "SELECT id FROM messages WHERE queue=? AND status='cancelled' AND "
+                        "(available_at IS NOT NULL OR consumer_id IS NOT NULL OR delivery_id IS NOT NULL "
+                        "OR lease_token IS NOT NULL OR claimed_at IS NOT NULL OR lease_until IS NOT NULL)"
+                    ),
+                ),
             )
             for name, query in queries:
                 rows = await (
@@ -1403,6 +1419,13 @@ class SQLiteBroker:
                         await cursor.execute(
                             "DELETE FROM expired_messages WHERE queue=? AND message_id=?",
                             (queue, issue.message_id),
+                        )
+                    elif issue.name == "cancelled_with_active_state":
+                        await cursor.execute(
+                            "UPDATE messages SET available_at=NULL, consumer_id=NULL, delivery_id=NULL, "
+                            "lease_token=NULL, claimed_at=NULL, lease_until=NULL "
+                            "WHERE id=? AND status='cancelled'",
+                            (issue.message_id,),
                         )
                     elif issue.name == "missing_index" and issue.detail:
                         definitions = {

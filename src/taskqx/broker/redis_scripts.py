@@ -447,3 +447,25 @@ if ARGV[6] == 'expired' then redis.call('HSET', KEYS[2], 'expired_at', ARGV[8], 
 if (ARGV[6] == 'ready' or ARGV[6] == 'delayed') and ARGV[9] ~= '0' then redis.call('ZADD', KEYS[4], ARGV[9], ARGV[2]) end
 redis.call('HINCRBY', KEYS[6], 'submitted_total', 1); return {1, ARGV[2], ARGV[3], entry}
 """
+
+# KEYS: message, stream, ready, delayed, expiry, cleanup:cancelled.
+# ARGV: message_id, group, now, reason, cancelled_cleanup_ttl.
+CANCEL_MESSAGE = """
+local status = redis.call('HGET', KEYS[1], 'status')
+if not status then return {0, ''} end
+if status ~= 'ready' and status ~= 'delayed' then return {0, status} end
+local entry = redis.call('HGET', KEYS[1], 'entry_id')
+if entry and entry ~= '' then redis.call('XACK', KEYS[2], ARGV[2], entry); redis.call('XDEL', KEYS[2], entry) end
+redis.call('ZREM', KEYS[3], ARGV[1]); redis.call('ZREM', KEYS[4], ARGV[1]); redis.call('ZREM', KEYS[5], ARGV[1])
+redis.call('HSET', KEYS[1], 'status', 'cancelled', 'entry_id', '', 'available_at', '', 'last_action', 'cancelled', 'last_reason', ARGV[4])
+redis.call('HDEL', KEYS[1], 'consumer_id', 'delivery_id', 'lease_token', 'claimed_at', 'lease_until')
+local cancel_ttl = tonumber(ARGV[5] or '-1')
+if cancel_ttl and cancel_ttl >= 0 then
+  local cleanup_at = tonumber(ARGV[3]) + cancel_ttl
+  redis.call('HSET', KEYS[1], 'cleanup_at', cleanup_at)
+  redis.call('ZADD', KEYS[6], cleanup_at, ARGV[1])
+else
+  redis.call('HDEL', KEYS[1], 'cleanup_at')
+end
+return {1, 'cancelled'}
+"""

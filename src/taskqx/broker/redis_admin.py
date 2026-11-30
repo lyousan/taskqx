@@ -195,6 +195,7 @@ class RedisAdmin:
                 "cleanup:acked",
                 "cleanup:expired",
                 "cleanup:dead_lettered",
+                "cleanup:cancelled",
                 "serializers",
                 "dedup-index",
             )

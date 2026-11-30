@@ -12,6 +12,7 @@ from .health import HealthReport
 from .submission.base import PreparedSubmission
 from .types import (
     BatchSubmitItemResult,
+    CancelResult,
     ConsumerOptions,
     FinishOutcome,
     MessageState,
@@ -169,6 +170,9 @@ class TaskBroker(Protocol):
     async def cleanup(
         self, queue: str | None = None, *, limit: int | None = None
     ) -> int: ...
+    async def cancel_message(
+        self, message_id: str, *, reason: str | None = None
+    ) -> CancelResult: ...
 
 
 class SubmissionStore(Protocol):

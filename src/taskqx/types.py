@@ -28,6 +28,7 @@ class MessageStatus(str, Enum):
     ACKED = "acked"
     DEAD_LETTERED = "dead_lettered"
     EXPIRED = "expired"
+    CANCELLED = "cancelled"
 
 
 class SubmitDecision(str, Enum):
@@ -203,6 +204,16 @@ class SubmitResult:
     existing_message_id: str | None = None
     stream_entry_id: str | None = None
     dedup_expires_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CancelResult:
+    """一次消息取消操作的确定性结果。"""
+
+    message_id: str
+    cancelled: bool
+    status: MessageStatus | None
+    reason: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
