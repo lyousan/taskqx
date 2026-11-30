@@ -167,23 +167,19 @@ class RedisAdmin:
         )
 
     async def delete_queue(self, queue: str) -> int:
-        """Permanently remove a queue and every message-related Redis key it owns."""
+        """Permanently remove a queue and every Redis key it owns.
+
+        Queue-owned dedup keys are discovered from the queue-scoped
+        ``dedup-index`` ZSet rather than scanning namespace-wide ``dedup:*``
+        keys; any unindexed legacy dedup keys expire naturally via Redis TTL.
+        """
 
         self._broker._validate_queue(queue)
-        message_ids = {
-            _as_text(raw_key).rsplit(":", 1)[-1]
-            async for raw_key in self._broker._redis.scan_iter(
-                match=f"{self._broker._namespace}:queue:{queue}:message:*"
-            )
-        }
-        dedup_keys: list[str] = []
-        async for raw_key in self._broker._redis.scan_iter(
-            match=f"{self._broker._namespace}:dedup:*"
-        ):
-            key = _as_text(raw_key)
-            message_id = await self._broker._redis.get(key)
-            if message_id is not None and _as_text(message_id) in message_ids:
-                dedup_keys.append(key)
+        chunk_size = 500
+        message_ids = await self._scan_queue_message_ids(queue, chunk_size=chunk_size)
+        dedup_keys = await self._collect_owned_dedup_keys(
+            queue, message_ids, chunk_size=chunk_size
+        )
         queue_keys = [
             self._broker._queue_key(queue, kind)
             for kind in (
@@ -199,24 +195,84 @@ class RedisAdmin:
                 "cleanup:acked",
                 "cleanup:expired",
                 "cleanup:dead_lettered",
+                "serializers",
+                "dedup-index",
             )
         ]
         keys = [
             *queue_keys,
-            *[
+            *(
                 self._broker._message_key(queue, message_id)
                 for message_id in message_ids
-            ],
+            ),
             *dedup_keys,
         ]
-        if keys:
-            await self._broker._redis.unlink(*keys)
+        for start in range(0, len(keys), chunk_size):
+            await self._broker._redis.unlink(*keys[start : start + chunk_size])
         await self._broker._redis.srem(self._broker._queue_catalog_key(), queue)
         if message_ids:
-            await self._broker._redis.hdel(
-                self._broker._message_index_key(), *message_ids
-            )
+            ids = list(message_ids)
+            for start in range(0, len(ids), chunk_size):
+                await self._broker._redis.hdel(
+                    self._broker._message_index_key(),
+                    *ids[start : start + chunk_size],
+                )
         return len(message_ids)
+
+    async def _scan_queue_message_ids(
+        self, queue: str, *, chunk_size: int
+    ) -> set[str]:
+        pattern = f"{self._broker._namespace}:queue:{queue}:message:*"
+        scan = getattr(self._broker._redis, "scan", None)
+        if not callable(scan):
+            return {
+                _as_text(raw_key).rsplit(":", 1)[-1]
+                async for raw_key in self._broker._redis.scan_iter(match=pattern)
+            }
+        cursor = 0
+        message_ids: set[str] = set()
+        while True:
+            cursor, batch = await scan(cursor=cursor, match=pattern, count=chunk_size)
+            for raw_key in batch:
+                message_ids.add(_as_text(raw_key).rsplit(":", 1)[-1])
+            if cursor == 0:
+                break
+        return message_ids
+
+    async def _collect_owned_dedup_keys(
+        self, queue: str, message_ids: set[str], *, chunk_size: int
+    ) -> list[str]:
+        if not message_ids:
+            return []
+        dedup_index = self._broker._queue_key(queue, "dedup-index")
+        zrange = getattr(self._broker._redis, "zrange", None)
+        if not callable(zrange):
+            return []
+        zremrangebyscore = getattr(self._broker._redis, "zremrangebyscore", None)
+        if callable(zremrangebyscore):
+            now_ts = _timestamp(await self._broker._now())
+            await zremrangebyscore(dedup_index, "-inf", now_ts - 1.0)
+        dedup_keys: list[str] = []
+        offset = 0
+        mget = getattr(self._broker._redis, "mget", None)
+        while True:
+            candidates = [
+                _as_text(raw)
+                for raw in await zrange(dedup_index, offset, offset + chunk_size - 1)
+            ]
+            if not candidates:
+                break
+            if callable(mget):
+                values = await mget(candidates)
+            else:
+                values = [await self._broker._redis.get(key) for key in candidates]
+            for key, raw_owner in zip(candidates, values, strict=True):
+                if raw_owner is not None and _as_text(raw_owner) in message_ids:
+                    dedup_keys.append(key)
+            if len(candidates) < chunk_size:
+                break
+            offset += chunk_size
+        return dedup_keys
 
     def _replay_dedup(
         self,
@@ -311,6 +367,7 @@ class RedisAdmin:
             dedup_ttl=dedup_ttl,
         )
         await self._broker._ensure_group(message.queue)
+        now_ts = _timestamp(await self._broker._now())
         result = int(
             await replay_dead_letter_call(
                 self._broker,
@@ -320,7 +377,7 @@ class RedisAdmin:
                 envelope=self._broker._encode(message),
                 attempt="0" if reset_attempt else data["attempt"],
                 expires_at=_timestamp(message.expires_at) if message.expires_at else 0,
-                now=_timestamp(await self._broker._now()),
+                now=now_ts,
                 old_dedup_key=old_key,
                 new_dedup_key=new_key,
                 keep=keep,
@@ -328,6 +385,16 @@ class RedisAdmin:
             ).execute(self._broker._redis)
         )
         self._ensure_replayed(result, "未找到指定死信")
+        await self._sync_replay_indexes(
+            source_queue=queue,
+            target_queue=message.queue,
+            data=data,
+            now_ts=now_ts,
+            old_key=old_key,
+            new_key=new_key,
+            keep=keep,
+            ttl_ms=ttl,
+        )
 
     async def replay_expired(
         self,
@@ -373,6 +440,7 @@ class RedisAdmin:
             dedup_ttl=dedup_ttl,
         )
         await self._broker._ensure_group(message.queue)
+        now_ts = _timestamp(await self._broker._now())
         result = int(
             await replay_expired_call(
                 self._broker,
@@ -381,7 +449,7 @@ class RedisAdmin:
                 message_id=message_id,
                 envelope=self._broker._encode(message),
                 expires_at=_timestamp(expires_at) if expires_at else 0,
-                now=_timestamp(await self._broker._now()),
+                now=now_ts,
                 old_dedup_key=old_key,
                 new_dedup_key=new_key,
                 keep=keep,
@@ -389,6 +457,53 @@ class RedisAdmin:
             ).execute(self._broker._redis)
         )
         self._ensure_replayed(result, "未找到指定过期消息")
+        await self._sync_replay_indexes(
+            source_queue=queue,
+            target_queue=message.queue,
+            data=data,
+            now_ts=now_ts,
+            old_key=old_key,
+            new_key=new_key,
+            keep=keep,
+            ttl_ms=ttl,
+        )
+
+    async def _sync_replay_indexes(
+        self,
+        *,
+        source_queue: str,
+        target_queue: str,
+        data: Mapping[str, str],
+        now_ts: float,
+        old_key: str,
+        new_key: str,
+        keep: bool,
+        ttl_ms: int,
+    ) -> None:
+        raw_name = data.get("serializer_name")
+        raw_version = data.get("serializer_version")
+        if raw_name and raw_version:
+            await self._broker._record_serializer_identity(
+                target_queue, raw_name, raw_version
+            )
+        if not keep:
+            if old_key:
+                await self._broker._redis.zrem(
+                    self._broker._queue_key(source_queue, "dedup-index"), old_key
+                )
+            if new_key and ttl_ms > 0:
+                await self._broker._record_queue_dedup(
+                    target_queue, new_key, now_ts + ttl_ms / 1000.0
+                )
+        elif old_key and source_queue != target_queue:
+            pttl = await self._broker._redis.pttl(old_key)
+            if pttl > 0:
+                await self._broker._record_queue_dedup(
+                    target_queue, old_key, now_ts + pttl / 1000.0
+                )
+            await self._broker._redis.zrem(
+                self._broker._queue_key(source_queue, "dedup-index"), old_key
+            )
 
     @staticmethod
     def _ensure_replayed(result: int, missing_message: str) -> None:

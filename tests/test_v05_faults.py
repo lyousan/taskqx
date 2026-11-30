@@ -94,14 +94,17 @@ async def test_redis_lua_disconnect_before_and_after_ack_is_observable(
     before = await redis_broker.submit(queue="jobs", payload={"case": "before"})
     delivery = await redis_broker.consumer("jobs").__anext__()
     original_eval = redis_broker._redis.eval
+    original_evalsha = redis_broker._redis.evalsha
 
     async def disconnect_before(*_args: object) -> object:
         raise ConnectionError("disconnect before Lua")
 
     monkeypatch.setattr(redis_broker._redis, "eval", disconnect_before)
+    monkeypatch.setattr(redis_broker._redis, "evalsha", disconnect_before)
     with pytest.raises(ConnectionError, match="before Lua"):
         await delivery.ack()
     monkeypatch.setattr(redis_broker._redis, "eval", original_eval)
+    monkeypatch.setattr(redis_broker._redis, "evalsha", original_evalsha)
     assert (
         await redis_broker._redis.hget(
             redis_broker._message_key("jobs", before.message_id), "status"
@@ -111,14 +114,20 @@ async def test_redis_lua_disconnect_before_and_after_ack_is_observable(
     after = await redis_broker.submit(queue="jobs", payload={"case": "after"})
     second = await redis_broker.consumer("jobs").__anext__()
 
-    async def disconnect_after(*args: object) -> object:
+    async def disconnect_after_eval(*args: object) -> object:
         await original_eval(*args)
         raise ConnectionError("disconnect after Lua")
 
-    monkeypatch.setattr(redis_broker._redis, "eval", disconnect_after)
+    async def disconnect_after_evalsha(*args: object) -> object:
+        await original_evalsha(*args)
+        raise ConnectionError("disconnect after Lua")
+
+    monkeypatch.setattr(redis_broker._redis, "eval", disconnect_after_eval)
+    monkeypatch.setattr(redis_broker._redis, "evalsha", disconnect_after_evalsha)
     with pytest.raises(ConnectionError, match="after Lua"):
         await second.ack()
     monkeypatch.setattr(redis_broker._redis, "eval", original_eval)
+    monkeypatch.setattr(redis_broker._redis, "evalsha", original_evalsha)
     assert (
         await redis_broker._redis.hget(
             redis_broker._message_key("jobs", after.message_id), "status"
