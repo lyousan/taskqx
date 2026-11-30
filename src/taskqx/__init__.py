@@ -28,6 +28,13 @@ from .errors import (
     ValidationError,
 )
 from .health import HealthCheck, HealthReport
+from .middleware import (
+    AroundHandleInterceptor,
+    HandleContext,
+    HandleNext,
+    Middleware,
+    SubmitInterceptor,
+)
 from .observability import (
     BrokerEvent,
     EventSink,
@@ -59,6 +66,7 @@ from .types import (
 from .worker import TaskWorker
 
 __all__ = [
+    "AroundHandleInterceptor",
     "AutoCleanupConfig",
     "BackendCapabilities",
     "BackendScheduler",
@@ -76,6 +84,8 @@ __all__ = [
     "FinishOutcome",
     "FixedBackoff",
     "GaugeMetricsSink",
+    "HandleContext",
+    "HandleNext",
     "HandlerTimeoutError",
     "HealthCheck",
     "HealthReport",
@@ -87,6 +97,7 @@ __all__ = [
     "MessageStatus",
     "MessageSummary",
     "MetricsSink",
+    "Middleware",
     "Page",
     "PayloadDecodingError",
     "PayloadSchema",
@@ -107,6 +118,7 @@ __all__ = [
     "SubmissionCapabilities",
     "SubmissionStore",
     "SubmitDecision",
+    "SubmitInterceptor",
     "SubmitRequest",
     "SubmitResult",
     "TaskBroker",

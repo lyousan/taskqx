@@ -24,7 +24,7 @@ from ..consistency import (
 )
 from ..errors import BrokerClosedError, SerializerUnavailableError, ValidationError
 from ..health import HealthCheck, HealthReport
-from ..middleware import Middleware
+from ..middleware import AroundHandleInterceptor, Middleware
 from ..naming import validate_persistent_name
 from ..observability import EventSink, MetricsSink, metric
 from ..pagination import decode_cursor, encode_cursor, validate_page_limit
@@ -829,6 +829,7 @@ class RedisBroker:
         heartbeat_seconds: float | None = None,
         payload_type: type[Any] | None = None,
         handler_timeout: float | timedelta | None = None,
+        around_handle: Iterable[AroundHandleInterceptor] | None = None,
     ) -> TaskWorker:
         """创建一个真正受 ``concurrency`` 限制的 Worker。"""
         selected = options or ConsumerOptions(
@@ -851,6 +852,7 @@ class RedisBroker:
             heartbeat_seconds=heartbeat_seconds,
             payload_type=payload_type,
             handler_timeout=handler_timeout,
+            around_handle=around_handle,
         )
 
     async def run(
@@ -867,6 +869,7 @@ class RedisBroker:
         handler_timeout: float | timedelta | None = None,
         shutdown_timeout: float | timedelta | None = None,
         handle_signals: bool = False,
+        around_handle: Iterable[AroundHandleInterceptor] | None = None,
     ) -> None:
         await self.worker(
             queue,
@@ -878,6 +881,7 @@ class RedisBroker:
             heartbeat_seconds=heartbeat_seconds,
             payload_type=payload_type,
             handler_timeout=handler_timeout,
+            around_handle=around_handle,
         ).run(shutdown_timeout=shutdown_timeout, handle_signals=handle_signals)
 
     async def _claim(
