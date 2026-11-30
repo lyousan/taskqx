@@ -163,6 +163,8 @@ class RedisStateMachine:
             delivery, outcome, reason=reason, error_type=error_type or None
         )
         if outcome is FinishOutcome.ACKED and acked_ttl == timedelta(0):
+            if broker._cluster_mode:
+                await broker._redis.hdel(broker._message_index_key(), message_id)
             await metric(broker.metrics, "cleaned_total", 1, queue=queue)
         broker._maintenance.maybe_schedule_background_cleanup(queue)
         return outcome

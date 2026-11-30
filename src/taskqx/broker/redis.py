@@ -7,7 +7,7 @@ import base64
 import hashlib
 import json
 import logging
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal, overload
@@ -22,7 +22,12 @@ from ..consistency import (
     KeyspaceMigrationReport,
     RepairReport,
 )
-from ..errors import BrokerClosedError, SerializerUnavailableError, ValidationError
+from ..errors import (
+    BrokerClosedError,
+    SerializerUnavailableError,
+    UnsupportedCapabilityError,
+    ValidationError,
+)
 from ..health import (
     DEFAULT_SCHEDULER_STALE_AFTER,
     HealthCheck,
@@ -76,6 +81,7 @@ from ._time import timestamp as _timestamp
 from .redis_admin import RedisAdmin
 from .redis_components import RedisConsumer, RedisDelivery
 from .redis_maintenance import RedisMaintenance
+from .redis_migration import migrate_redis_keyspace
 from .redis_observability import RedisObservability
 from .redis_state_machine import RedisStateMachine
 
@@ -103,13 +109,15 @@ _MESSAGE_SUMMARY_FIELDS = (
 _CLOCK_SKEW_WARNING_SECONDS = 5.0
 _REDIS_SCHEMA_VERSION = "1"
 _REDIS_KEYSPACE_VERSION = "2"
+_REDIS_CLUSTER_KEYSPACE_VERSION = "3"
 
 
 class RedisBroker:
     """使用 Redis Lua 原子迁移实现的异步 v0.1 backend。
 
     默认命名空间为 ``taskqx``。每个 broker 应使用独立 namespace，便于隔离测试
-    或不同业务。当前仅支持 Redis standalone；Sentinel 和 Cluster 将由独立 backend 提供。
+    或不同业务。支持 Redis standalone、Sentinel（``from_sentinel``）及
+    Redis Cluster 同槽 keyspace 模式（``cluster_mode=True``）。
     """
 
     capabilities = BackendCapabilities(
@@ -147,6 +155,7 @@ class RedisBroker:
         event_sink: EventSink | None = None,
         events: EventSink | None = None,
         allow_legacy_names: bool = False,
+        cluster_mode: bool = False,
         scheduler_stale_after: float | timedelta = DEFAULT_SCHEDULER_STALE_AFTER,
         scheduler_error_after: float | timedelta | None = None,
     ) -> None:
@@ -181,6 +190,8 @@ class RedisBroker:
             raise ValidationError("default_ack_tombstone_ttl 必须为正数 timedelta")
         if auto_cleanup is not None and not isinstance(auto_cleanup, AutoCleanupConfig):
             raise ValidationError("auto_cleanup 必须是 AutoCleanupConfig 或 None")
+        if not isinstance(cluster_mode, bool):
+            raise ValidationError("cluster_mode 必须为 bool")
         (
             self._scheduler_stale_after,
             self._scheduler_error_after,
@@ -195,6 +206,18 @@ class RedisBroker:
         )
         self._redis, self._namespace = redis, namespace
         self._allow_legacy_names = allow_legacy_names
+        self._cluster_mode = cluster_mode
+        self._keyspace_version = (
+            _REDIS_CLUSTER_KEYSPACE_VERSION
+            if cluster_mode
+            else _REDIS_KEYSPACE_VERSION
+        )
+        self.capabilities = replace(
+            type(self).capabilities,
+            cross_queue_atomic_batch=not cluster_mode,
+            cross_queue_replay=not cluster_mode,
+            global_dedup=not cluster_mode,
+        )
         self._default_max_attempts, self._default_dedup_ttl = (
             default_max_attempts,
             default_dedup_ttl,
@@ -239,6 +262,7 @@ class RedisBroker:
         )
         self._submission_service = SubmissionService(self, self._prepare_submission)
         self._clock_skew_checked = False
+        self._sentinel: Any | None = None
         self._observability = RedisObservability(self)
         self._state_machine = RedisStateMachine(self)
         self._maintenance = RedisMaintenance(self)
@@ -255,11 +279,119 @@ class RedisBroker:
             raise ValidationError("Redis backend 需要安装 taskqx[redis]") from exc
         return cls(Redis.from_url(url, decode_responses=True), **kwargs)
 
+    @classmethod
+    def from_sentinel(
+        cls,
+        sentinels: Sequence[tuple[str, int]],
+        service_name: str,
+        *,
+        db: int | None = None,
+        username: str | None = None,
+        password: str | None = None,
+        min_other_sentinels: int = 0,
+        sentinel_kwargs: Mapping[str, Any] | None = None,
+        connection_kwargs: Mapping[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> RedisBroker:
+        """通过 Redis Sentinel 发现主节点并创建异步 ``RedisBroker``；需要 ``taskqx[redis]``。"""
+        try:
+            from redis.asyncio.sentinel import Sentinel
+        except ImportError as exc:
+            raise ValidationError("Redis backend 需要安装 taskqx[redis]") from exc
+        if isinstance(sentinels, (str, bytes)) or not isinstance(sentinels, Iterable):
+            raise ValidationError("sentinels 必须为非空的 (host, port) 序列")
+        normalized_sentinels: list[tuple[str, int]] = []
+        for node in sentinels:
+            if not isinstance(node, (tuple, list)) or len(node) != 2:
+                raise ValidationError("sentinels 的每一项必须为 (host, port) 二元组")
+            host, port = node
+            if (
+                not isinstance(host, str)
+                or not host.strip()
+                or isinstance(port, bool)
+                or not isinstance(port, int)
+                or port < 1
+                or port > 65535
+            ):
+                raise ValidationError(
+                    "sentinels 节点必须包含有效的非空 host 与 1..65535 端口"
+                )
+            normalized_sentinels.append((host, port))
+        if not normalized_sentinels:
+            raise ValidationError("sentinels 必须为非空的 (host, port) 序列")
+        if not isinstance(service_name, str) or not service_name.strip():
+            raise ValidationError("service_name 必须为非空字符串")
+        if (
+            isinstance(min_other_sentinels, bool)
+            or not isinstance(min_other_sentinels, int)
+            or min_other_sentinels < 0
+        ):
+            raise ValidationError("min_other_sentinels 必须为非负整数")
+        if db is not None and (
+            isinstance(db, bool) or not isinstance(db, int) or db < 0
+        ):
+            raise ValidationError("db 必须为非负整数或 None")
+        if sentinel_kwargs is not None and not isinstance(sentinel_kwargs, Mapping):
+            raise ValidationError("sentinel_kwargs 必须为 Mapping 或 None")
+        if connection_kwargs is not None and not isinstance(connection_kwargs, Mapping):
+            raise ValidationError("connection_kwargs 必须为 Mapping 或 None")
+
+        client_kwargs: dict[str, Any] = dict(connection_kwargs or {})
+        if client_kwargs.get("decode_responses") is False:
+            raise ValidationError("RedisBroker 要求 decode_responses=True")
+        client_kwargs["decode_responses"] = True
+        if db is not None:
+            client_kwargs["db"] = db
+        else:
+            client_kwargs.setdefault("db", 0)
+        if username is not None:
+            client_kwargs["username"] = username
+        if password is not None:
+            client_kwargs["password"] = password
+
+        sentinel = Sentinel(
+            normalized_sentinels,
+            min_other_sentinels=min_other_sentinels,
+            sentinel_kwargs=dict(sentinel_kwargs)
+            if sentinel_kwargs is not None
+            else None,
+            **client_kwargs,
+        )
+        master_client = sentinel.master_for(service_name)
+        broker = cls(master_client, **kwargs)
+        broker._sentinel = sentinel
+        return broker
+
+    def _queue_hash_tag(self, queue: str) -> str:
+        return f"{{{self._namespace}:queue:{queue}}}"
+
     def _queue_key(self, queue: str, kind: str) -> str:
+        if self._cluster_mode:
+            return f"{self._queue_hash_tag(queue)}:{kind}"
         return f"{self._namespace}:queue:{queue}:{kind}"
 
     def _message_key(self, queue: str, message_id: str) -> str:
+        if self._cluster_mode:
+            return f"{self._queue_hash_tag(queue)}:message:{message_id}"
         return f"{self._namespace}:queue:{queue}:message:{message_id}"
+
+    def _message_key_pattern(self, queue: str) -> str:
+        if self._cluster_mode:
+            return f"{self._queue_hash_tag(queue)}:message:*"
+        return f"{self._namespace}:queue:{queue}:message:*"
+
+    def _queue_kind_scan_spec(self, kind: str) -> tuple[str, str, str]:
+        if self._cluster_mode:
+            return (
+                f"{{{self._namespace}:queue:*}}:{kind}",
+                f"{{{self._namespace}:queue:",
+                f"}}:{kind}",
+            )
+        return (
+            f"{self._namespace}:queue:*:{kind}",
+            f"{self._namespace}:queue:",
+            f":{kind}",
+        )
 
     def _legacy_message_key(self, message_id: str) -> str:
         return f"{self._namespace}:message:{message_id}"
@@ -328,11 +460,19 @@ class RedisBroker:
     def _scheduler_meta_key(self) -> str:
         return f"{self._namespace}:meta:scheduler"
 
-    def _dedup_key(self, scope: str, key: str) -> str:
+    def _dedup_key(
+        self, scope: str, key: str, *, queue: str | None = None
+    ) -> str:
         """以固定长度摘要构造 dedup key，隔离特殊字符与分隔符。"""
 
         scope_hash = hashlib.sha256(scope.encode()).hexdigest()
         key_hash = hashlib.sha256(key.encode()).hexdigest()
+        if self._cluster_mode:
+            if queue is None:
+                raise UnsupportedCapabilityError(
+                    "Cluster 模式下 dedup key 必须绑定到具体 queue"
+                )
+            return f"{self._queue_hash_tag(queue)}:dedup:{scope_hash}:{key_hash}"
         return f"{self._namespace}:dedup:{scope_hash}:{key_hash}"
 
     def _validate_queue(self, queue: str) -> None:
@@ -355,6 +495,27 @@ class RedisBroker:
         ttl = self._auto_cleanup(queue).ttl_for(status)
         return -1.0 if ttl is None else ttl.total_seconds()
 
+    def _validate_submission_store(self, store: Any) -> None:
+        if self._cluster_mode:
+            if (
+                isinstance(store, _SubmissionRedisSubmissionStore)
+                and not store._cluster_mode
+            ):
+                raise UnsupportedCapabilityError(
+                    "Cluster 模式必须使用 cluster_mode=True 的 Redis SubmissionStore"
+                )
+            if store.capabilities.global_dedup:
+                raise UnsupportedCapabilityError(
+                    "Cluster 模式不支持跨队列全局去重（global_dedup=True）的 SubmissionStore"
+                )
+        elif (
+            isinstance(store, _SubmissionRedisSubmissionStore)
+            and store._cluster_mode
+        ):
+            raise UnsupportedCapabilityError(
+                "Standalone 模式不能使用 cluster_mode=True 的 Redis SubmissionStore"
+            )
+
     def _configure_submission_stores(
         self,
         submission_store: Any | None,
@@ -369,6 +530,8 @@ class RedisBroker:
             queue_submission_profiles=queue_submission_profiles,
         )
         self._submission_stores = self._submission_router.stores
+        for store in self._submission_stores.values():
+            self._validate_submission_store(store)
         self._queue_submission_profiles = self._submission_router.profiles
         self.submission_store = self._submission_router.default
 
@@ -382,11 +545,13 @@ class RedisBroker:
         )
 
     def _submission_store_for(self, queue: str) -> Any:
-        return (
+        store = (
             self.submission_store
             if self._submission_router.profile_for(queue) == "default"
             else self._submission_router.for_queue(queue)
         )
+        self._validate_submission_store(store)
+        return store
 
     def _ensure_open(self) -> None:
         if self._closed:
@@ -425,6 +590,11 @@ class RedisBroker:
             self._closed = True
             await self._maintenance.close()
             await self._redis.aclose()
+            if self._sentinel is not None:
+                for sentinel_client in getattr(self._sentinel, "sentinels", ()):
+                    aclose = getattr(sentinel_client, "aclose", None)
+                    if callable(aclose):
+                        await aclose()
 
     def select_namespace(self, namespace: str) -> None:
         """Switch this broker's observation and operation namespace."""
@@ -606,6 +776,7 @@ class RedisBroker:
         """校验请求、生成 ID 并序列化；不在此处触碰 Redis 状态。"""
         self._ensure_open()
         self._validate_queue(queue)
+        self._submission_store_for(queue)
         if (dedup_key is None) != (dedup_scope is None):
             raise ValidationError("dedup_key 与 dedup_scope 必须同时提供")
         config = self._queue_config(queue)
@@ -709,7 +880,7 @@ class RedisBroker:
         if result.accepted:
             await self._register_queue(prepared.queue)
             await self._redis.setnx(
-                self._keyspace_version_key(), _REDIS_KEYSPACE_VERSION
+                self._keyspace_version_key(), self._keyspace_version
             )
             await self._redis.hset(
                 self._message_index_key(), prepared.message_id, prepared.queue
@@ -724,7 +895,9 @@ class RedisBroker:
             ):
                 await self._record_queue_dedup(
                     prepared.queue,
-                    self._dedup_key(prepared.dedup_scope, prepared.dedup_key),
+                    self._dedup_key(
+                        prepared.dedup_scope, prepared.dedup_key, queue=prepared.queue
+                    ),
                     _timestamp(prepared.created_at) + prepared.dedup_ttl_ms / 1000.0,
                 )
             if prepared.status == MessageStatus.EXPIRED.value:
@@ -851,11 +1024,8 @@ class RedisBroker:
         if catalog:
             return catalog
         queues: set[str] = set()
-        prefix = f"{self._namespace}:queue:"
-        suffix = ":stats"
-        async for raw_key in self._redis.scan_iter(
-            match=f"{self._namespace}:queue:*:stats"
-        ):
+        match, prefix, suffix = self._queue_kind_scan_spec("stats")
+        async for raw_key in self._redis.scan_iter(match=match):
             key = _as_text(raw_key)
             if key.startswith(prefix) and key.endswith(suffix):
                 queues.add(key[len(prefix) : -len(suffix)])
@@ -1148,11 +1318,10 @@ class RedisBroker:
         scan_cursor = self._scan_cursor(cursor)
         items: list[MessageSummary] = []
         seen_keys: set[str] = set()
+        match = self._message_key_pattern(queue)
         while len(items) < limit:
-            scan_cursor, keys = await self._redis.scan(
-                cursor=scan_cursor,
-                match=f"{self._namespace}:queue:{queue}:message:*",
-                count=max(10, limit * 2),
+            scan_cursor, keys = await self._scan_queue_page(
+                queue, cursor=scan_cursor, match=match, count=max(10, limit * 2)
             )
             for key in keys:
                 if key in seen_keys:
@@ -1198,11 +1367,10 @@ class RedisBroker:
         scan_cursor = self._scan_cursor(cursor)
         items: list[MessageState] = []
         seen_keys: set[str] = set()
+        match = self._message_key_pattern(queue)
         while len(items) < limit:
-            scan_cursor, keys = await self._redis.scan(
-                cursor=scan_cursor,
-                match=f"{self._namespace}:queue:{queue}:message:*",
-                count=max(10, limit * 2),
+            scan_cursor, keys = await self._scan_queue_page(
+                queue, cursor=scan_cursor, match=match, count=max(10, limit * 2)
             )
             for key in keys:
                 if key in seen_keys:
@@ -1223,6 +1391,31 @@ class RedisBroker:
                 break
         next_cursor = encode_cursor(scan_cursor) if scan_cursor != 0 else None
         return Page(tuple(items), next_cursor, None)
+
+    async def _scan_queue_page(
+        self, queue: str, *, cursor: int, match: str, count: int
+    ) -> tuple[int, list[str]]:
+        """Run one SCAN step, unwrapping RedisCluster single-node cursors safely."""
+        get_node_from_key = getattr(self._redis, "get_node_from_key", None)
+        kwargs: dict[str, Any] = {"cursor": cursor, "match": match, "count": count}
+        if self._cluster_mode and callable(get_node_from_key):
+            kwargs["target_nodes"] = get_node_from_key(self._queue_key(queue, "stats"))
+        next_cursor, batch = await self._redis.scan(**kwargs)
+        keys = [_as_text(key) for key in batch]
+        if isinstance(next_cursor, Mapping):
+            if len(next_cursor) == 1:
+                return int(next(iter(next_cursor.values()))), keys
+            if any(int(val) != 0 for val in next_cursor.values()):
+                all_keys = list(keys)
+                seen = set(all_keys)
+                async for raw_key in self._redis.scan_iter(match=match):
+                    text_key = _as_text(raw_key)
+                    if text_key not in seen:
+                        seen.add(text_key)
+                        all_keys.append(text_key)
+                return 0, all_keys
+            return 0, keys
+        return int(next_cursor), keys
 
     @staticmethod
     def _scan_cursor(cursor: str | None) -> int:
@@ -1297,7 +1490,7 @@ class RedisBroker:
                 if len(found) >= limit:
                     break
             return found
-        cursor = 0
+        cursor: Any = 0
         keys: list[str] = []
         seen: set[str] = set()
         for _ in range(max_steps):
@@ -1311,6 +1504,18 @@ class RedisBroker:
                     keys.append(key)
                     if len(keys) >= limit:
                         return keys
+            if isinstance(cursor, Mapping):
+                if any(int(val) != 0 for val in cursor.values()):
+                    scan_iter = getattr(self._redis, "scan_iter", None)
+                    if callable(scan_iter):
+                        async for raw_key in scan_iter(match=match):
+                            key = _as_text(raw_key)
+                            if key not in seen:
+                                seen.add(key)
+                                keys.append(key)
+                                if len(keys) >= limit:
+                                    return keys
+                break
             if cursor == 0:
                 break
         return keys
@@ -1323,10 +1528,9 @@ class RedisBroker:
             catalog = await self._catalog_queues()
             queues.update(catalog)
         if not catalog:
-            stream_suffix = ":stream"
-            stream_prefix = f"{self._namespace}:queue:"
+            match, stream_prefix, stream_suffix = self._queue_kind_scan_spec("stream")
             for key in await self._bounded_scan(
-                match=f"{self._namespace}:queue:*:stream",
+                match=match,
                 limit=self._health_sample_size,
             ):
                 if key.startswith(stream_prefix) and key.endswith(stream_suffix):
@@ -1354,11 +1558,20 @@ class RedisBroker:
                         return sampled
                 if cursor == 0:
                     break
-        if not sampled and keyspace_version != _REDIS_KEYSPACE_VERSION:
-            for pattern in (
-                f"{self._namespace}:queue:*:message:*",
-                f"{self._namespace}:message:*",
-            ):
+        if not sampled and keyspace_version != self._keyspace_version:
+            patterns = (
+                (
+                    f"{{{self._namespace}:queue:*}}:message:*",
+                    f"{self._namespace}:queue:*:message:*",
+                    f"{self._namespace}:message:*",
+                )
+                if self._cluster_mode
+                else (
+                    f"{self._namespace}:queue:*:message:*",
+                    f"{self._namespace}:message:*",
+                )
+            )
+            for pattern in patterns:
                 remaining = limit - len(sampled)
                 if remaining <= 0:
                     break
@@ -1676,7 +1889,7 @@ class RedisBroker:
         )
         message_fields: dict[str, Any] = {}
         async for raw_key in self._redis.scan_iter(
-            match=f"{self._namespace}:queue:{queue}:message:*"
+            match=self._message_key_pattern(queue)
         ):
             fields = await self._redis.hgetall(raw_key)
             message_id = _as_text(raw_key).rsplit(":", 1)[-1]
@@ -1986,72 +2199,16 @@ class RedisBroker:
             await self._redis.xdel(stream, *stale_ids)
 
     async def migrate_keyspace(
-        self, *, dry_run: bool = True
+        self, *, dry_run: bool = True, target_version: str | None = None
     ) -> KeyspaceMigrationReport:
-        """Move legacy message hashes into the queue-scoped v0.7 keyspace.
+        """Move legacy/standalone keys into target keyspace (v2 or Cluster v3).
 
         Operators must stop producers, consumers, and schedulers before applying
-        this explicit, resumable migration. A source hash is removed only after
-        its queue-scoped replacement and global lookup index are present.
+        this explicit, resumable migration. A source key is removed only after
+        its replacement is present and conflict checks pass.
         """
-
-        await self.start()
-        migrated: list[str] = []
-        resumed: list[str] = []
-        conflicts: list[ConsistencyIssue] = []
-        async for raw_key in self._redis.scan_iter(
-            match=f"{self._namespace}:message:*"
-        ):
-            source_key = _as_text(raw_key)
-            message_id = source_key.rsplit(":", 1)[-1]
-            fields = await self._redis.hgetall(source_key)
-            raw_queue = fields.get("queue", fields.get(b"queue"))
-            if raw_queue is None:
-                conflicts.append(
-                    ConsistencyIssue("legacy_message_missing_queue", message_id)
-                )
-                continue
-            queue = _as_text(raw_queue)
-            try:
-                self._validate_queue(queue)
-            except ValidationError as exc:
-                conflicts.append(
-                    ConsistencyIssue("legacy_message_invalid_queue", message_id, str(exc))
-                )
-                continue
-            target_key = self._message_key(queue, message_id)
-            existing = await self._redis.hgetall(target_key)
-            if existing and existing != fields:
-                conflicts.append(
-                    ConsistencyIssue("message_key_conflict", message_id, queue)
-                )
-                continue
-            was_resumed = bool(existing)
-            if dry_run:
-                (resumed if was_resumed else migrated).append(message_id)
-                continue
-            if not existing:
-                await self._redis.hset(target_key, mapping=fields)
-            await self._register_queue(queue)
-            raw_name = fields.get("serializer_name", fields.get(b"serializer_name"))
-            raw_version = fields.get(
-                "serializer_version", fields.get(b"serializer_version")
-            )
-            if raw_name is not None and raw_version is not None:
-                await self._record_serializer_identity(
-                    queue, _as_text(raw_name), _as_text(raw_version)
-                )
-            await self._redis.hset(self._message_index_key(), message_id, queue)
-            await self._redis.unlink(source_key)
-            (resumed if was_resumed else migrated).append(message_id)
-        if not dry_run and not conflicts:
-            await self._redis.set(self._keyspace_version_key(), _REDIS_KEYSPACE_VERSION)
-        return KeyspaceMigrationReport(
-            self._namespace,
-            dry_run,
-            tuple(sorted(migrated)),
-            tuple(sorted(resumed)),
-            tuple(conflicts),
+        return await migrate_redis_keyspace(
+            self, dry_run=dry_run, target_version=target_version
         )
 
     async def cleanup_deprecated_keys(self, *, dry_run: bool = True) -> tuple[str, ...]:

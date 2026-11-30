@@ -48,3 +48,6 @@ class KeyspaceMigrationReport:
     migrated: tuple[str, ...]
     resumed: tuple[str, ...]
     conflicts: tuple[ConsistencyIssue, ...]
+    target_version: str = "2"
+    migrated_keys: tuple[str, ...] = ()
+    resumed_keys: tuple[str, ...] = ()
