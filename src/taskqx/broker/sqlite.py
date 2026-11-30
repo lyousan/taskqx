@@ -54,6 +54,7 @@ from ..types import (
     SubmitResult,
     TaskMessage,
     utc_now,
+    validate_priority,
 )
 from ..worker import Handler, TaskWorker
 from ._time import datetime_from_timestamp as _datetime
@@ -68,6 +69,8 @@ from .sqlite_state_machine import SQLiteStateMachine
 
 BrokerT = TypeVar("BrokerT", bound="SQLiteBroker")
 logger = logging.getLogger(__name__)
+
+_PRIORITY_UNSET: Any = object()
 
 _SQLITE_SCHEMA_VERSION = str(CURRENT_SQLITE_SCHEMA_VERSION)
 _REQUIRED_SQLITE_INDEXES = frozenset(
@@ -91,6 +94,7 @@ class SQLiteBroker:
         high_throughput=False,
         batch_submit=True,
         batch_atomic=True,
+        priority=True,
         paginated_observation=True,
         stable_pagination_cursors=True,
         message_status_filter=True,
@@ -201,9 +205,9 @@ class SQLiteBroker:
                 delivery_id TEXT, lease_token TEXT, claimed_at REAL, lease_until REAL,
                 last_action TEXT, last_reason TEXT, acked_at REAL, retention_until REAL,
                 cleanup_at REAL, workflow_id TEXT, parent_id TEXT,
-                payload_pruned INTEGER NOT NULL DEFAULT 0
+                payload_pruned INTEGER NOT NULL DEFAULT 0,
+                priority INTEGER NOT NULL DEFAULT 0
             );
-            CREATE INDEX IF NOT EXISTS idx_messages_claim ON messages(queue, status, created_at);
             CREATE INDEX IF NOT EXISTS idx_messages_lease ON messages(status, lease_until);
             CREATE INDEX IF NOT EXISTS idx_messages_expiry ON messages(status, expires_at);
             CREATE TABLE IF NOT EXISTS dedup_records (
@@ -429,6 +433,7 @@ class SQLiteBroker:
                 "max_attempts": message.max_attempts,
                 "payload_schema_name": message.payload_schema_name,
                 "payload_schema_version": message.payload_schema_version,
+                "priority": message.priority,
             }
         )
 
@@ -465,6 +470,7 @@ class SQLiteBroker:
             max_attempts=data["max_attempts"],
             payload_schema_name=data.get("payload_schema_name"),
             payload_schema_version=data.get("payload_schema_version"),
+            priority=data.get("priority", 0),
         )
 
     async def submit(
@@ -483,6 +489,7 @@ class SQLiteBroker:
         workflow_id: str | None = None,
         parent_id: str | None = None,
         payload_type: type[Any] | None = None,
+        priority: int = _PRIORITY_UNSET,
     ) -> SubmitResult:
         """Submit one draft or use the legacy keyword form.
 
@@ -510,6 +517,7 @@ class SQLiteBroker:
                     )
                 )
                 or payload is not PAYLOAD_UNSET
+                or priority is not _PRIORITY_UNSET
             ):
                 raise ValidationError("提交草稿不能与关键字参数混用")
             if not isinstance(submission, SubmitRequest):
@@ -530,6 +538,7 @@ class SQLiteBroker:
             workflow_id=workflow_id,
             parent_id=parent_id,
             payload_type=payload_type,
+            priority=0 if priority is _PRIORITY_UNSET else priority,
         )
 
     async def submit_from(self, message: TaskMessage, **overrides: Any) -> SubmitResult:
@@ -554,10 +563,12 @@ class SQLiteBroker:
         payload_type: type[Any] | None = None,
         payload_schema_name: str | None = None,
         payload_schema_version: str | None = None,
+        priority: int = 0,
     ) -> tuple[PreparedSubmission, TaskMessage]:
         """校验请求、生成 ID 并序列化；不在此处执行持久化。"""
         self._ensure_open()
         self._validate_queue(queue)
+        priority_value = validate_priority(priority)
         if (dedup_key is None) != (dedup_scope is None):
             raise ValidationError("dedup_key 与 dedup_scope 必须同时提供")
         config = self._queue_config(queue)
@@ -608,6 +619,7 @@ class SQLiteBroker:
             available_at,
             schema.name if schema else payload_schema_name,
             schema.version if schema else payload_schema_version,
+            priority_value,
         )
         envelope = self._message_json(message)
         if (
@@ -634,6 +646,7 @@ class SQLiteBroker:
             workflow_id=message.workflow_id,
             parent_id=message.parent_id,
             max_queue_size=config.max_queue_size,
+            priority=priority_value,
         )
         return prepared, message
 
@@ -1629,7 +1642,7 @@ class SQLiteBroker:
                         )
                     elif issue.name == "missing_index" and issue.detail:
                         definitions = {
-                            "idx_messages_claim": "CREATE INDEX IF NOT EXISTS idx_messages_claim ON messages(queue, status, created_at)",
+                            "idx_messages_claim": "CREATE INDEX IF NOT EXISTS idx_messages_claim ON messages(queue, status, priority DESC, created_at, id)",
                             "idx_messages_lease": "CREATE INDEX IF NOT EXISTS idx_messages_lease ON messages(status, lease_until)",
                             "idx_messages_expiry": "CREATE INDEX IF NOT EXISTS idx_messages_expiry ON messages(status, expires_at)",
                         }

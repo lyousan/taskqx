@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from ..capabilities import DedupGuarantee, SubmissionCapabilities
-from ..types import SubmitResult
+from ..types import SubmitResult, validate_priority
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,6 +30,10 @@ class PreparedSubmission:
     workflow_id: str | None = None
     parent_id: str | None = None
     max_queue_size: int | None = None
+    priority: int = 0
+
+    def __post_init__(self) -> None:
+        validate_priority(self.priority)
 
 
 def resolve_max_queue_size(

@@ -36,12 +36,12 @@ class _EvalSpy:
     async def eval(self, script: str, numkeys: int, *items: str) -> list[object]:
         self.calls.append((script, numkeys, items))
         args = items[numkeys:]
-        if numkeys == 8:
+        if numkeys == 10:
             return [1, args[1], args[2], "1-0"]
         count = int(args[0])
         result: list[object] = []
         for index in range(count):
-            offset = 1 + index * 13
+            offset = 1 + index * 18
             result.extend([1, args[offset + 1], args[offset + 2], f"{index + 1}-0"])
         return result
 

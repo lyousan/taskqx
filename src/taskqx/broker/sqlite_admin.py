@@ -794,7 +794,7 @@ class SQLiteAdmin:
                     reuse_dedup=mode == "keep",
                 )
                 await cursor.execute(
-                    "UPDATE messages SET queue=?, envelope=?, status=?, attempt=?, consumer_id=NULL, "
+                    "UPDATE messages SET queue=?, envelope=?, status=?, attempt=?, priority=?, consumer_id=NULL, "
                     "delivery_id=NULL, lease_token=NULL, claimed_at=NULL, lease_until=NULL, "
                     "cleanup_at=NULL, last_action='replayed' WHERE id=?",
                     (
@@ -802,6 +802,7 @@ class SQLiteAdmin:
                         self._broker._message_json(replayed),
                         MessageStatus.READY.value,
                         0 if reset_attempt else row["attempt"],
+                        replayed.priority,
                         message_id,
                     ),
                 )
@@ -874,7 +875,7 @@ class SQLiteAdmin:
                     reuse_dedup=mode == "keep",
                 )
                 await cursor.execute(
-                    "UPDATE messages SET queue=?, envelope=?, status=?, expires_at=?, consumer_id=NULL, "
+                    "UPDATE messages SET queue=?, envelope=?, status=?, expires_at=?, priority=?, consumer_id=NULL, "
                     "delivery_id=NULL, lease_token=NULL, claimed_at=NULL, lease_until=NULL, "
                     "cleanup_at=NULL, last_action='replayed' WHERE id=?",
                     (
@@ -882,6 +883,7 @@ class SQLiteAdmin:
                         self._broker._message_json(message),
                         MessageStatus.READY.value,
                         _timestamp(expires_at) if expires_at else None,
+                        message.priority,
                         message_id,
                     ),
                 )

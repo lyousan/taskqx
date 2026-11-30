@@ -8,7 +8,7 @@ import aiosqlite
 
 from ..errors import ValidationError
 
-CURRENT_SQLITE_SCHEMA_VERSION: Final = 2
+CURRENT_SQLITE_SCHEMA_VERSION: Final = 3
 
 
 async def apply_sqlite_migrations(
@@ -38,6 +38,27 @@ async def apply_sqlite_migrations(
                 await cursor.execute(
                     "CREATE TABLE IF NOT EXISTS taskqx_schema_migrations (version INTEGER PRIMARY KEY, applied_at REAL NOT NULL)"
                 )
+            elif next_version == 3:
+                table_row = await (
+                    await cursor.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table' AND name='messages'"
+                    )
+                ).fetchone()
+                if table_row is not None:
+                    columns = {
+                        col[1]
+                        for col in await (
+                            await cursor.execute("PRAGMA table_info(messages)")
+                        ).fetchall()
+                    }
+                    if "priority" not in columns:
+                        await cursor.execute(
+                            "ALTER TABLE messages ADD COLUMN priority INTEGER NOT NULL DEFAULT 0"
+                        )
+                    await cursor.execute("DROP INDEX IF EXISTS idx_messages_claim")
+                    await cursor.execute(
+                        "CREATE INDEX idx_messages_claim ON messages(queue, status, priority DESC, created_at, id)"
+                    )
             if fail_at_version == next_version:
                 raise RuntimeError(
                     f"injected SQLite migration failure at version {next_version}"

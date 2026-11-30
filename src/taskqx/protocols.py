@@ -87,6 +87,7 @@ class TaskBroker(Protocol):
         workflow_id: str | None = None,
         parent_id: str | None = None,
         payload_type: type[Any] | None = None,
+        priority: int = 0,
     ) -> SubmitResult: ...
     @overload
     async def submit_many(
