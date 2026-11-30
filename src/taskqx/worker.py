@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import random
+import signal
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
@@ -13,7 +15,10 @@ from typing import TYPE_CHECKING, Any
 
 from typing_extensions import Self
 
+from .config import normalize_duration_seconds
 from .errors import (
+    BrokerClosedError,
+    HandlerTimeoutError,
     LeaseLostError,
     PayloadDecodingError,
     RejectMessage,
@@ -31,6 +36,9 @@ if TYPE_CHECKING:
 Handler = Callable[[TaskMessage], Awaitable[None] | None]
 
 logger = logging.getLogger(__name__)
+
+_CLAIM_BACKOFF_INITIAL_SECONDS = 0.05
+_CLAIM_BACKOFF_MAX_SECONDS = 5.0
 
 
 class TaskWorker:
@@ -53,12 +61,16 @@ class TaskWorker:
         retry_policy: RetryPolicy | None = None,
         heartbeat_seconds: float | None = None,
         payload_type: type[Any] | None = None,
+        handler_timeout: float | timedelta | None = None,
     ) -> None:
         if concurrency < 1:
             raise ValidationError("concurrency 必须大于等于 1")
         base = options or ConsumerOptions()
         if heartbeat_seconds is not None and heartbeat_seconds <= 0:
             raise ValidationError("heartbeat_seconds 必须为正数")
+        self._handler_timeout = normalize_duration_seconds(
+            handler_timeout, "handler_timeout", allow_zero=False
+        )
         self._broker, self.queue, self._handler = broker, queue, handler
         self._options = ConsumerOptions(
             concurrency=1,
@@ -76,6 +88,9 @@ class TaskWorker:
             else base.lease_seconds / 3
         )
         self.concurrency, self._closed = concurrency, False
+        self._stop_event = asyncio.Event()
+        self._closing_started = False
+        self._closing_done = asyncio.Event()
         self._consumers: list[TaskConsumer] = []
         self._tasks: list[asyncio.Task[None]] = []
 
@@ -102,11 +117,95 @@ class TaskWorker:
                 )
             )
 
-    async def run(self) -> None:
-        """运行直到调用方取消或调用 :meth:`close`。"""
+    async def run(
+        self,
+        *,
+        shutdown_timeout: float | timedelta | None = None,
+        handle_signals: bool = False,
+    ) -> None:
+        """运行直到调用方取消、收到停机信号或调用 :meth:`close`。"""
+        timeout_seconds = normalize_duration_seconds(
+            shutdown_timeout, "shutdown_timeout", allow_zero=True
+        )
+        if not isinstance(handle_signals, bool):
+            raise ValidationError("handle_signals 必须为 bool")
         await self.start()
-        if self._tasks:
-            await asyncio.gather(*self._tasks)
+        loop = asyncio.get_running_loop()
+        registered_signals: list[tuple[signal.Signals, Any]] = []
+        signal_shutdown_task: asyncio.Task[None] | None = None
+
+        def _on_signal() -> None:
+            nonlocal signal_shutdown_task
+            if signal_shutdown_task is None:
+                signal_shutdown_task = loop.create_task(
+                    self.close(timeout=timeout_seconds),
+                    name=f"taskqx:{self.queue}:shutdown",
+                )
+
+        if handle_signals:
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                try:
+                    previous_handler = signal.getsignal(sig)
+                    loop.add_signal_handler(sig, _on_signal)
+                    registered_signals.append((sig, previous_handler))
+                except (NotImplementedError, RuntimeError) as exc:
+                    logger.warning(
+                        "taskqx failed to install signal handler",
+                        extra={
+                            "backend": type(self._broker).__name__,
+                            "namespace": getattr(self._broker, "_namespace", None),
+                            "queue": self.queue,
+                            "signal": sig.name,
+                            "error_type": type(exc).__name__,
+                        },
+                    )
+        try:
+            await self._await_run_tasks()
+        except asyncio.CancelledError:
+            await self._cancel_all_tasks()
+            raise
+        finally:
+            for sig, previous_handler in registered_signals:
+                with contextlib.suppress(NotImplementedError, RuntimeError):
+                    loop.remove_signal_handler(sig)
+                if (
+                    previous_handler is not None
+                    and getattr(previous_handler, "__module__", "")
+                    != "asyncio.unix_events"
+                ):
+                    with contextlib.suppress(ValueError, OSError):
+                        signal.signal(sig, previous_handler)
+            if signal_shutdown_task is not None:
+                await asyncio.gather(signal_shutdown_task, return_exceptions=True)
+
+    async def _await_run_tasks(self) -> None:
+        pending: set[asyncio.Task[None]] = set(self._tasks)
+        while pending:
+            done, pending = await asyncio.wait(
+                pending, return_when=asyncio.FIRST_COMPLETED
+            )
+            for task in done:
+                if task.cancelled():
+                    continue
+                exc = task.exception()
+                if exc is not None and not self._closing_started:
+                    await self._cancel_all_tasks()
+                    raise exc
+        if self._closing_started:
+            await self._closing_done.wait()
+
+    async def _cancel_all_tasks(self) -> None:
+        self._closed = True
+        self._stop_event.set()
+        for consumer in self._consumers:
+            await consumer.close()
+        current = asyncio.current_task()
+        pending = [task for task in self._tasks if task is not current]
+        for task in pending:
+            if not task.done():
+                task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
 
     async def __aenter__(self) -> Self:
         await self.start()
@@ -115,28 +214,134 @@ class TaskWorker:
     async def __aexit__(self, *_: object) -> None:
         await self.close()
 
-    async def close(self) -> None:
-        """停止新领取并等待正在执行的 handler 正常终结。"""
-        if self._closed:
+    async def close(self, timeout: float | timedelta | None = None) -> None:
+        """停止新领取并等待正在执行的 handler 正常终结；超时后取消剩余任务且不伪造 ACK。"""
+        timeout_seconds = normalize_duration_seconds(
+            timeout, "timeout", allow_zero=True
+        )
+        if self._closing_started:
+            await self._closing_done.wait()
             return
+        self._closing_started = True
         self._closed = True
-        for consumer in self._consumers:
-            await consumer.close()
-        current = asyncio.current_task()
-        pending = [task for task in self._tasks if task is not current]
-        if pending:
-            await asyncio.gather(*pending)
+        self._stop_event.set()
+        try:
+            for consumer in self._consumers:
+                await consumer.close()
+            current = asyncio.current_task()
+            pending = [task for task in self._tasks if task is not current]
+            if pending:
+                if timeout_seconds is None:
+                    await asyncio.gather(*pending)
+                else:
+                    done, not_done = await asyncio.wait(
+                        pending, timeout=timeout_seconds
+                    )
+                    if not_done:
+                        logger.warning(
+                            "taskqx worker shutdown timed out; cancelling remaining tasks",
+                            extra={
+                                "backend": type(self._broker).__name__,
+                                "namespace": getattr(self._broker, "_namespace", None),
+                                "queue": self.queue,
+                                "message_id": None,
+                                "delivery_id": None,
+                                "consumer_id": self._consumer_id,
+                                "attempt": None,
+                                "max_attempts": None,
+                                "action": "shutdown",
+                                "outcome": "timed_out",
+                                "retry_delay": None,
+                                "error_type": "TimeoutError",
+                                "handler_error_type": None,
+                                "remaining_tasks": len(not_done),
+                                "shutdown_timeout": timeout_seconds,
+                            },
+                        )
+                        for task in not_done:
+                            task.cancel()
+                        await asyncio.gather(*not_done, return_exceptions=True)
+                    for task in done:
+                        if not task.cancelled():
+                            exc = task.exception()
+                            if exc is not None:
+                                raise exc
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            for task in self._tasks:
+                if task is not current and not task.done():
+                    task.cancel()
+            pending = [task for task in self._tasks if task is not current]
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            raise
+        finally:
+            self._closing_done.set()
 
     async def _serve(self, consumer: TaskConsumer) -> None:
+        consecutive_failures = 0
         while not self._closed:
             try:
                 delivery = await consumer.__anext__()
             except StopAsyncIteration:
                 return
+            except (asyncio.CancelledError, BrokerClosedError):
+                raise
+            except Exception as exc:
+                consecutive_failures += 1
+                delay = _jittered_backoff_seconds(
+                    consecutive_failures,
+                    initial=_CLAIM_BACKOFF_INITIAL_SECONDS,
+                    maximum=_CLAIM_BACKOFF_MAX_SECONDS,
+                )
+                logger.warning(
+                    "taskqx consumer claim failed; backing off",
+                    exc_info=(type(exc), exc, exc.__traceback__),
+                    extra={
+                        "backend": type(self._broker).__name__,
+                        "namespace": getattr(self._broker, "_namespace", None),
+                        "queue": self.queue,
+                        "message_id": None,
+                        "delivery_id": None,
+                        "consumer_id": self._consumer_id,
+                        "attempt": consecutive_failures,
+                        "max_attempts": None,
+                        "action": "claim",
+                        "outcome": "retry",
+                        "retry_delay": delay,
+                        "error_type": type(exc).__name__,
+                        "handler_error_type": None,
+                    },
+                )
+                if await self._sleep_until_stopped(delay):
+                    return
+                continue
+            consecutive_failures = 0
             await self._handle(delivery)
+
+    async def _sleep_until_stopped(self, seconds: float) -> bool:
+        if self._closed:
+            return True
+        try:
+            await asyncio.wait_for(self._stop_event.wait(), timeout=seconds)
+            return True
+        except asyncio.TimeoutError:
+            return self._closed
+
+    async def _invoke_handler(self, message: TaskMessage) -> None:
+        result = self._handler(message)
+        if result is not None:
+            await result
+
+    async def _stop_heartbeat(self, heartbeat: asyncio.Task[None]) -> None:
+        if not heartbeat.done():
+            heartbeat.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await heartbeat
 
     async def _handle(self, delivery: TaskDelivery) -> None:
         heartbeat = asyncio.create_task(self._heartbeat(delivery))
+        handler_task: asyncio.Task[None] | None = None
         try:
             started_at = time.perf_counter()
             message = delivery.message
@@ -150,12 +355,44 @@ class TaskWorker:
                         schema_version=message.payload_schema_version,
                     ),
                 )
-            result = self._handler(message)
-            if result is not None:
-                await result
+            handler_task = asyncio.create_task(self._invoke_handler(message))
+            if self._handler_timeout is None:
+                await handler_task
+            else:
+                done, _ = await asyncio.wait(
+                    {handler_task}, timeout=self._handler_timeout
+                )
+                if handler_task not in done:
+                    handler_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await handler_task
+                    await self._stop_heartbeat(heartbeat)
+                    timeout_exc = HandlerTimeoutError(
+                        f"handler exceeded timeout of {self._handler_timeout:g}s"
+                    )
+                    self._log_failure(
+                        logging.WARNING,
+                        "taskqx handler timed out",
+                        delivery,
+                        timeout_exc,
+                        action="timeout",
+                        outcome="timed_out",
+                    )
+                    raise timeout_exc
+                await handler_task
         except asyncio.CancelledError:
+            if handler_task is not None and not handler_task.done():
+                handler_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await handler_task
             # 不在取消路径中伪造 ACK/Retry；后端会在 lease 到期后恢复消息。
             raise
+        except HandlerTimeoutError as exc:
+            policy = self._retry_policy or RetryPolicy()
+            if isinstance(exc, policy.reject_on):
+                await self._reject(delivery, exc, _reason(exc))
+            else:
+                await self._retry(delivery, exc)
         except RejectMessage as exc:
             await self._reject(delivery, exc, _reason(exc))
         except PayloadDecodingError as exc:
@@ -169,17 +406,50 @@ class TaskWorker:
             else:
                 await self._reject(delivery, exc, _reason(exc))
         else:
-            await delivery.ack()
-            await metric(
-                getattr(self._broker, "metrics", None),
-                "processing_duration",
-                time.perf_counter() - started_at,
-                queue=self.queue,
-            )
+            if await self._ack(delivery):
+                await metric(
+                    getattr(self._broker, "metrics", None),
+                    "processing_duration",
+                    time.perf_counter() - started_at,
+                    queue=self.queue,
+                )
         finally:
-            heartbeat.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await heartbeat
+            await self._stop_heartbeat(heartbeat)
+
+    async def _run_terminal(
+        self,
+        delivery: TaskDelivery,
+        action: str,
+        call: Callable[[], Awaitable[FinishOutcome]],
+        *,
+        handler_error_type: str | None = None,
+    ) -> FinishOutcome | None:
+        try:
+            return await call()
+        except (asyncio.CancelledError, BrokerClosedError):
+            raise
+        except LeaseLostError as exc:
+            await self._record_lease_lost(
+                delivery,
+                exc,
+                action=action,
+                handler_error_type=handler_error_type,
+            )
+            return None
+        except Exception as transition_error:  # noqa: BLE001 - terminal faults must be logged without faking ACK.
+            self._log_failure(
+                logging.ERROR,
+                f"taskqx {action} state transition failed",
+                delivery,
+                transition_error,
+                action=action,
+                outcome="failed",
+                handler_error_type=handler_error_type,
+            )
+            return None
+
+    async def _ack(self, delivery: TaskDelivery) -> bool:
+        return await self._run_terminal(delivery, "ack", delivery.ack) is not None
 
     async def _retry(self, delivery: TaskDelivery, error: BaseException) -> None:
         policy = self._retry_policy
@@ -192,25 +462,18 @@ class TaskWorker:
             action="retry",
             retry_delay=delay,
         )
-        try:
-            if policy is None:
-                # Preserve the v0.1 Delivery retry(reason=...) contract.
-                outcome = await delivery.retry(reason=_reason(error))
-            else:
-                outcome = await delivery.retry(
+        outcome = await self._run_terminal(
+            delivery,
+            "retry",
+            lambda: (
+                delivery.retry(reason=_reason(error))
+                if policy is None
+                else delivery.retry(
                     reason=_reason(error), delay=delay, max_attempts=policy.max_attempts
                 )
-        except Exception as transition_error:
-            self._log_failure(
-                logging.ERROR,
-                "taskqx retry state transition failed",
-                delivery,
-                transition_error,
-                action="retry",
-                outcome="failed",
-                handler_error_type=type(error).__name__,
-            )
-            raise
+            ),
+            handler_error_type=type(error).__name__,
+        )
         if outcome is FinishOutcome.DEAD_LETTERED:
             self._log_failure(
                 logging.ERROR,
@@ -225,19 +488,14 @@ class TaskWorker:
     async def _reject(
         self, delivery: TaskDelivery, error: BaseException, reason: str
     ) -> None:
-        try:
-            outcome = await delivery.reject(reason=reason, error=error)
-        except Exception as transition_error:
-            self._log_failure(
-                logging.ERROR,
-                "taskqx reject state transition failed",
-                delivery,
-                transition_error,
-                action="reject",
-                outcome="failed",
-                handler_error_type=type(error).__name__,
-            )
-            raise
+        outcome = await self._run_terminal(
+            delivery,
+            "reject",
+            lambda: delivery.reject(reason=reason, error=error),
+            handler_error_type=type(error).__name__,
+        )
+        if outcome is None:
+            return
         self._log_failure(
             logging.ERROR,
             "taskqx message dead-lettered",
@@ -246,6 +504,30 @@ class TaskWorker:
             action="reject",
             outcome=outcome.value,
         )
+
+    async def _record_lease_lost(
+        self,
+        delivery: TaskDelivery,
+        error: LeaseLostError,
+        *,
+        action: str,
+        handler_error_type: str | None = None,
+    ) -> None:
+        self._log_failure(
+            logging.WARNING,
+            f"taskqx delivery lease lost during {action}",
+            delivery,
+            error,
+            action=action,
+            outcome="lease_lost",
+            handler_error_type=handler_error_type,
+        )
+        if not getattr(error, "metric_recorded", False):
+            await metric(
+                getattr(self._broker, "metrics", None),
+                "lease_lost_total",
+                queue=delivery.message.queue,
+            )
 
     def _log_failure(
         self,
@@ -286,15 +568,49 @@ class TaskWorker:
         )
 
     async def _heartbeat(self, delivery: TaskDelivery) -> None:
+        consecutive_failures = 0
+        next_sleep = self._heartbeat_seconds
+        initial_backoff = min(
+            _CLAIM_BACKOFF_INITIAL_SECONDS, self._heartbeat_seconds / 2
+        )
+        max_backoff = min(_CLAIM_BACKOFF_MAX_SECONDS, self._heartbeat_seconds)
         while True:
-            await asyncio.sleep(self._heartbeat_seconds)
+            await asyncio.sleep(next_sleep)
             try:
                 await delivery.extend_lease()
-            except LeaseLostError:
+            except asyncio.CancelledError:
+                raise
+            except (LeaseLostError, BrokerClosedError):
                 # Handler 结束后 ACK/Retry 会再次得到明确的 LeaseLostError；
                 # heartbeat 自身不应在 finally 阶段覆盖业务终结结果。
                 return
+            except Exception as exc:  # noqa: BLE001 - transient heartbeat errors must be logged and retried.
+                consecutive_failures += 1
+                next_sleep = _jittered_backoff_seconds(
+                    consecutive_failures,
+                    initial=initial_backoff,
+                    maximum=max_backoff,
+                )
+                self._log_failure(
+                    logging.WARNING,
+                    "taskqx lease heartbeat failed; retrying",
+                    delivery,
+                    exc,
+                    action="extend_lease",
+                    outcome="retry",
+                    retry_delay=timedelta(seconds=next_sleep),
+                )
+            else:
+                consecutive_failures = 0
+                next_sleep = self._heartbeat_seconds
 
 
 def _reason(error: BaseException) -> str:
     return f"{type(error).__name__}: {error}"
+
+
+def _jittered_backoff_seconds(
+    attempt: int, *, initial: float, maximum: float, factor: float = 2.0
+) -> float:
+    base = min(maximum, initial * (factor ** max(0, attempt - 1)))
+    return base * (0.5 + 0.5 * random.random())

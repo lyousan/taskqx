@@ -1,5 +1,8 @@
 """Taskqx 的领域异常。"""
 
+import asyncio
+import sys
+
 
 class TaskqxError(Exception):
     """所有 Taskqx 异常的基类。"""
@@ -11,6 +14,10 @@ class ValidationError(TaskqxError, ValueError):
 
 class LeaseLostError(TaskqxError):
     """投递租约已失效，当前消费者不再能改变消息状态。"""
+
+    def __init__(self, *args: object, metric_recorded: bool = False) -> None:
+        super().__init__(*args)
+        self.metric_recorded = metric_recorded
 
 
 class UnsupportedCapabilityError(TaskqxError):
@@ -31,6 +38,17 @@ class BrokerClosedError(TaskqxError):
 
 class RetryableError(TaskqxError):
     """提示高层 Worker 该失败可按 RetryPolicy 重试。"""
+
+
+if sys.version_info >= (3, 11):
+
+    class HandlerTimeoutError(RetryableError, TimeoutError):
+        """handler 执行超过配置的 handler_timeout。"""
+
+else:
+
+    class HandlerTimeoutError(RetryableError, asyncio.TimeoutError, TimeoutError):
+        """handler 执行超过配置的 handler_timeout。"""
 
 
 class RejectMessage(TaskqxError):
