@@ -1021,3 +1021,42 @@ async def test_sqlite_v4_migration_upgrades_v3_atomically_and_adds_rate_limit_sc
             await broker._connection.execute("SELECT queue FROM queue_rate_limits")
         ).fetchall()
         assert [row[0] for row in rows] == ["other"]
+
+
+@pytest.mark.asyncio
+async def test_sqlite_cancelled_claim_rolls_back_cleanly_without_transaction_leak() -> None:
+    async with SQLiteBroker(inline_maintenance=False) as broker:
+        delayed = await broker.submit(
+            queue="jobs",
+            payload={"kind": "after-cancel"},
+            delay=timedelta(milliseconds=10),
+        )
+        consumer = broker.consumer(
+            "jobs", options=ConsumerOptions(poll_interval=0.001)
+        )
+        try:
+            for _ in range(25):
+                with pytest.raises(asyncio.TimeoutError):
+                    await asyncio.wait_for(consumer.__anext__(), timeout=0.004)
+        finally:
+            await consumer.close()
+
+        # Also cancel a dedicated claim task directly after yielding to the loop.
+        claim_task = asyncio.create_task(broker.consumer("jobs").__anext__())
+        await asyncio.sleep(0)
+        claim_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await claim_task
+
+        await asyncio.sleep(0.02)
+        assert await broker.scheduler(queues=["jobs"]).tick() == 1
+        second = await broker.submit(queue="jobs", payload={"kind": "fresh"})
+        assert second.accepted is True
+        first_delivery = await receive(broker, "jobs")
+        second_delivery = await receive(broker, "jobs")
+        assert {first_delivery.message.id, second_delivery.message.id} == {
+            delayed.message_id,
+            second.message_id,
+        }
+        assert await first_delivery.ack() is FinishOutcome.ACKED
+        assert await second_delivery.ack() is FinishOutcome.ACKED

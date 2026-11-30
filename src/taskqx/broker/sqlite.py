@@ -73,7 +73,11 @@ from .sqlite_admin import SQLiteAdmin as _SQLiteAdmin
 from .sqlite_components import SQLiteConsumer, SQLiteDelivery
 from .sqlite_maintenance import MaintenanceEvent as _MaintenanceEvent
 from .sqlite_maintenance import SQLiteMaintenance
-from .sqlite_migrations import CURRENT_SQLITE_SCHEMA_VERSION, apply_sqlite_migrations
+from .sqlite_migrations import (
+    CURRENT_SQLITE_SCHEMA_VERSION,
+    apply_sqlite_migrations,
+    sqlite_transaction,
+)
 from .sqlite_state_machine import SQLiteStateMachine
 
 BrokerT = TypeVar("BrokerT", bound="SQLiteBroker")
@@ -1014,9 +1018,7 @@ class SQLiteBroker:
         target = 1 if paused else 0
         async with self._lock:
             assert self._connection is not None
-            cursor = await self._connection.cursor()
-            await cursor.execute("BEGIN IMMEDIATE")
-            try:
+            async with sqlite_transaction(self._connection) as cursor:
                 row = await (
                     await cursor.execute(
                         "SELECT paused FROM queue_controls WHERE queue=?",
@@ -1029,10 +1031,6 @@ class SQLiteBroker:
                     "ON CONFLICT(queue) DO UPDATE SET paused=excluded.paused, updated_at=excluded.updated_at",
                     (queue, target, _timestamp(now)),
                 )
-                await cursor.execute("COMMIT")
-            except Exception:
-                await cursor.execute("ROLLBACK")
-                raise
         return was_paused != paused
 
     async def pause_queue(self, queue: str) -> None:
@@ -1634,9 +1632,7 @@ class SQLiteBroker:
         now = _timestamp(self._now())
         async with self._lock:
             assert self._connection is not None
-            cursor = await self._connection.cursor()
-            await cursor.execute("BEGIN IMMEDIATE")
-            try:
+            async with sqlite_transaction(self._connection) as cursor:
                 for issue in repairable:
                     if issue.name == "missing_dead_letter":
                         row = await (
@@ -1701,10 +1697,6 @@ class SQLiteBroker:
                             "idx_messages_expiry": "CREATE INDEX IF NOT EXISTS idx_messages_expiry ON messages(status, expires_at)",
                         }
                         await cursor.execute(definitions[issue.detail])
-                await cursor.execute("COMMIT")
-            except Exception:
-                await cursor.execute("ROLLBACK")
-                raise
         return RepairReport(queue, "sqlite", None, False, repairable)
 
 

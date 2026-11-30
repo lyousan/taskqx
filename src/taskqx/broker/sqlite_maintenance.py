@@ -14,6 +14,7 @@ from ..errors import ValidationError
 from ..observability import event, metric
 from ..types import MessageStatus
 from ._time import timestamp as _timestamp
+from .sqlite_migrations import sqlite_transaction
 
 if TYPE_CHECKING:
     from .sqlite import SQLiteBroker
@@ -84,16 +85,10 @@ class SQLiteMaintenance:
         await broker.start()
         async with broker._lock:
             assert broker._connection is not None
-            cursor = await broker._connection.cursor()
-            await cursor.execute("BEGIN IMMEDIATE")
-            try:
+            async with sqlite_transaction(broker._connection) as cursor:
                 count, events, cleaned_counts = await self.maintain_detail(
                     cursor, broker._now(), queue
                 )
-                await cursor.execute("COMMIT")
-            except Exception:
-                await cursor.execute("ROLLBACK")
-                raise
         self.mark_inline_maintenance_ran(queue)
         await broker._emit_maintenance_events(events)
         for item_queue, cleaned in cleaned_counts.items():
@@ -116,16 +111,10 @@ class SQLiteMaintenance:
         await broker.start()
         async with broker._lock:
             assert broker._connection is not None
-            cursor = await broker._connection.cursor()
-            await cursor.execute("BEGIN IMMEDIATE")
-            try:
+            async with sqlite_transaction(broker._connection) as cursor:
                 counts = await self.cleanup_due(
                     cursor, broker._now(), queue, limit=limit
                 )
-                await cursor.execute("COMMIT")
-            except Exception:
-                await cursor.execute("ROLLBACK")
-                raise
         total = 0
         for item_queue, cleaned in counts.items():
             total += cleaned

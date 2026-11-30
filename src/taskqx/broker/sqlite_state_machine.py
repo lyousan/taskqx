@@ -21,6 +21,7 @@ from ._time import datetime_from_timestamp as _datetime
 from ._time import timestamp as _timestamp
 from .sqlite_components import SQLiteDelivery
 from .sqlite_maintenance import MaintenanceEvent
+from .sqlite_migrations import sqlite_transaction
 
 if TYPE_CHECKING:
     from .sqlite import SQLiteBroker, _MaintenanceEvent
@@ -57,9 +58,7 @@ class SQLiteStateMachine:
         async with broker._lock:
             broker._ensure_open()
             assert broker._connection is not None
-            cursor = await broker._connection.cursor()
-            await cursor.execute("BEGIN IMMEDIATE")
-            try:
+            async with sqlite_transaction(broker._connection) as cursor:
                 if run_inline_maintenance:
                     (
                         _,
@@ -88,10 +87,6 @@ class SQLiteStateMachine:
                             maintenance_events=maintenance_events,
                         )
                     )
-                await cursor.execute("COMMIT")
-            except Exception:
-                await cursor.execute("ROLLBACK")
-                raise
         if run_inline_maintenance:
             broker._maintenance.mark_inline_maintenance_ran(queue)
         await broker._emit_maintenance_events(maintenance_events)
@@ -347,9 +342,7 @@ class SQLiteStateMachine:
         async with broker._lock:
             broker._ensure_open()
             assert broker._connection is not None
-            cursor = await broker._connection.cursor()
-            await cursor.execute("BEGIN IMMEDIATE")
-            try:
+            async with sqlite_transaction(broker._connection) as cursor:
                 row = await (
                     await cursor.execute(
                         "SELECT * FROM messages WHERE id=?", (delivery.message.id,)
@@ -377,17 +370,12 @@ class SQLiteStateMachine:
                         reason="expired_during_lease_extension",
                         metric_name="expired_total",
                     )
-                    await cursor.execute("COMMIT")
                 else:
                     await cursor.execute(
                         "UPDATE messages SET lease_until=? WHERE id=?",
                         (_timestamp(until), row["id"]),
                     )
-                    await cursor.execute("COMMIT")
                     return until
-            except Exception:
-                await cursor.execute("ROLLBACK")
-                raise
         assert expired_event is not None
         await broker._emit_maintenance_events([expired_event])
         raise LeaseLostError("消息已过期")
@@ -409,9 +397,7 @@ class SQLiteStateMachine:
         async with broker._lock:
             broker._ensure_open()
             assert broker._connection is not None
-            cursor = await broker._connection.cursor()
-            await cursor.execute("BEGIN IMMEDIATE")
-            try:
+            async with sqlite_transaction(broker._connection) as cursor:
                 row = await (
                     await cursor.execute(
                         "SELECT * FROM messages WHERE id=?", (delivery.message.id,)
@@ -424,7 +410,6 @@ class SQLiteStateMachine:
                     and row["last_action"] == action
                     and row["status"] != MessageStatus.LEASED.value
                 ):
-                    await cursor.execute("COMMIT")
                     return FinishOutcome.IDEMPOTENT
                 elif (
                     row["status"] != MessageStatus.LEASED.value
@@ -433,9 +418,7 @@ class SQLiteStateMachine:
                     or row["lease_until"] <= _timestamp(now)
                 ):
                     lease_lost_message = "租约已经失效，不能终结当前投递"
-                if lease_lost_message is not None:
-                    await cursor.execute("ROLLBACK")
-                else:
+                if lease_lost_message is None:
                     assert row is not None
                     if row["expires_at"] is not None and row["expires_at"] <= _timestamp(
                         now
@@ -528,10 +511,6 @@ class SQLiteStateMachine:
                             cursor, row, now, "reject", reason, error
                         )
                         outcome = FinishOutcome.DEAD_LETTERED
-                    await cursor.execute("COMMIT")
-            except Exception:
-                await cursor.execute("ROLLBACK")
-                raise
         if lease_lost_message is not None:
             await metric(
                 broker.metrics, "lease_lost_total", queue=delivery.message.queue
@@ -657,9 +636,7 @@ class SQLiteStateMachine:
         async with broker._lock:
             broker._ensure_open()
             assert broker._connection is not None
-            cursor = await broker._connection.cursor()
-            await cursor.execute("BEGIN IMMEDIATE")
-            try:
+            async with sqlite_transaction(broker._connection) as cursor:
                 row = await (
                     await cursor.execute(
                         "SELECT id, queue, status, attempt, envelope, serializer_name, serializer_version "
@@ -668,14 +645,12 @@ class SQLiteStateMachine:
                     )
                 ).fetchone()
                 if row is None:
-                    await cursor.execute("COMMIT")
                     return CancelResult(message_id, False, None)
                 current_status = MessageStatus(row["status"])
                 if current_status not in (
                     MessageStatus.READY,
                     MessageStatus.DELAYED,
                 ):
-                    await cursor.execute("COMMIT")
                     return CancelResult(message_id, False, current_status)
                 cancelled_ttl = broker._auto_cleanup(row["queue"]).ttl_for(
                     MessageStatus.CANCELLED
@@ -690,10 +665,6 @@ class SQLiteStateMachine:
                     "last_reason=?, cleanup_at=? WHERE id=?",
                     (MessageStatus.CANCELLED.value, reason, cleanup_at, message_id),
                 )
-                await cursor.execute("COMMIT")
-            except Exception:
-                await cursor.execute("ROLLBACK")
-                raise
         await metric(broker.metrics, "cancelled_total", queue=row["queue"])
         try:
             message = broker._decode_message(

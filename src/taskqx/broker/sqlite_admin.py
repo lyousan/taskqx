@@ -28,6 +28,7 @@ from ..types import (
 )
 from ._time import datetime_from_timestamp as _datetime
 from ._time import timestamp as _timestamp
+from .sqlite_migrations import sqlite_transaction
 
 if TYPE_CHECKING:
     from .sqlite import SQLiteBroker
@@ -223,9 +224,7 @@ class SQLiteAdmin:
         await self._broker.start()
         async with self._broker._lock:
             assert self._broker._connection is not None
-            cursor = await self._broker._connection.cursor()
-            await cursor.execute("BEGIN IMMEDIATE")
-            try:
+            async with sqlite_transaction(self._broker._connection) as cursor:
                 await cursor.execute(
                     f"DELETE FROM {table} WHERE queue=? AND message_id=?",
                     (queue, message_id),
@@ -236,10 +235,6 @@ class SQLiteAdmin:
                         "DELETE FROM messages WHERE id=? AND queue=? AND status=?",
                         (message_id, queue, expected_status.value),
                     )
-                await cursor.execute("COMMIT")
-            except Exception:
-                await cursor.execute("ROLLBACK")
-                raise
         return deleted
 
     async def purge_dead_letters(
@@ -378,8 +373,7 @@ class SQLiteAdmin:
                     errors=(),
                     message_ids=tuple(matched),
                 )
-            await cursor.execute("BEGIN IMMEDIATE")
-            try:
+            async with sqlite_transaction(self._broker._connection) as cursor:
                 matched = await self._select_batch_ids(
                     cursor,
                     queue,
@@ -401,10 +395,6 @@ class SQLiteAdmin:
                         "DELETE FROM messages WHERE id=? AND queue=? AND status=?",
                         [(mid, queue, expected_status.value) for mid in matched],
                     )
-                await cursor.execute("COMMIT")
-            except Exception:
-                await cursor.execute("ROLLBACK")
-                raise
         return AdminBatchResult(
             queue=queue,
             dry_run=False,
@@ -620,9 +610,9 @@ class SQLiteAdmin:
         await self._broker.start()
         async with self._broker._lock:
             assert self._broker._connection is not None
-            cursor = await self._broker._connection.cursor()
-            try:
-                await cursor.execute("BEGIN")
+            async with sqlite_transaction(
+                self._broker._connection, immediate=False
+            ) as cursor:
                 row = await (
                     await cursor.execute(
                         "SELECT COUNT(*) FROM messages WHERE queue=?", (queue,)
@@ -648,10 +638,6 @@ class SQLiteAdmin:
                 await cursor.execute(
                     "DELETE FROM queue_rate_limits WHERE queue=?", (queue,)
                 )
-                await cursor.execute("COMMIT")
-            except Exception:
-                await cursor.execute("ROLLBACK")
-                raise
         return int(row[0])
 
     async def pause_queue(self, queue: str) -> None:
@@ -758,9 +744,7 @@ class SQLiteAdmin:
         )
         async with self._broker._lock:
             assert self._broker._connection is not None
-            cursor = await self._broker._connection.cursor()
-            await cursor.execute("BEGIN IMMEDIATE")
-            try:
+            async with sqlite_transaction(self._broker._connection) as cursor:
                 row = await (
                     await cursor.execute(
                         "SELECT m.* FROM messages m JOIN dead_letters d ON d.message_id=m.id "
@@ -813,10 +797,6 @@ class SQLiteAdmin:
                 await cursor.execute(
                     "DELETE FROM dead_letters WHERE message_id=?", (message_id,)
                 )
-                await cursor.execute("COMMIT")
-            except Exception:
-                await cursor.execute("ROLLBACK")
-                raise
 
     async def replay_expired(
         self,
@@ -843,9 +823,7 @@ class SQLiteAdmin:
         )
         async with self._broker._lock:
             assert self._broker._connection is not None
-            cursor = await self._broker._connection.cursor()
-            await cursor.execute("BEGIN IMMEDIATE")
-            try:
+            async with sqlite_transaction(self._broker._connection) as cursor:
                 row = await (
                     await cursor.execute(
                         "SELECT m.* FROM messages m JOIN expired_messages e ON e.message_id=m.id "
@@ -895,7 +873,3 @@ class SQLiteAdmin:
                 await cursor.execute(
                     "DELETE FROM expired_messages WHERE message_id=?", (message_id,)
                 )
-                await cursor.execute("COMMIT")
-            except Exception:
-                await cursor.execute("ROLLBACK")
-                raise
