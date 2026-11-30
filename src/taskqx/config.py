@@ -230,3 +230,43 @@ class QueueConfig:
             or self.max_concurrency <= 0
         ):
             raise ValidationError("QueueConfig.max_concurrency 必须为正整数")
+
+
+def validate_inline_maintenance_options(
+    inline_maintenance: bool,
+    inline_maintenance_interval: float | timedelta,
+) -> float:
+    """Validate broker-level inline maintenance flags and return interval seconds."""
+    if not isinstance(inline_maintenance, bool):
+        raise ValidationError("inline_maintenance 必须为 bool")
+    seconds = normalize_duration_seconds(
+        inline_maintenance_interval,
+        "inline_maintenance_interval",
+        allow_zero=True,
+    )
+    assert seconds is not None
+    return seconds
+
+
+def resolve_inline_maintenance_enabled(
+    config: QueueConfig, *, default: bool
+) -> bool:
+    """Resolve effective inline maintenance toggle for a queue."""
+    if config.inline_maintenance is not None:
+        return config.inline_maintenance
+    return default
+
+
+def resolve_inline_maintenance_interval_seconds(
+    config: QueueConfig, *, default_seconds: float
+) -> float:
+    """Resolve effective inline maintenance throttle interval in seconds."""
+    if config.inline_maintenance_interval is not None:
+        seconds = normalize_duration_seconds(
+            config.inline_maintenance_interval,
+            "QueueConfig.inline_maintenance_interval",
+            allow_zero=True,
+        )
+        assert seconds is not None
+        return seconds
+    return default_seconds

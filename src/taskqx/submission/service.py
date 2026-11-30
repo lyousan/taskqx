@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, Protocol
 
@@ -11,6 +12,7 @@ from ..types import BatchSubmitItemResult, SubmitRequest, SubmitResult, TaskMess
 from .base import PreparedSubmission
 
 PrepareSubmission = Callable[..., Awaitable[tuple[PreparedSubmission, TaskMessage]]]
+ValidateSubmission = Callable[[SubmitRequest], Awaitable[Any] | Any]
 
 
 class _SubmissionStore(Protocol):
@@ -35,9 +37,16 @@ class SubmissionOwner(Protocol):
 class SubmissionService:
     """Apply middleware, profile rules and result observation around Store calls."""
 
-    def __init__(self, owner: SubmissionOwner, prepare: PrepareSubmission) -> None:
+    def __init__(
+        self,
+        owner: SubmissionOwner,
+        prepare: PrepareSubmission,
+        *,
+        validate: ValidateSubmission | None = None,
+    ) -> None:
         self._owner = owner
         self._prepare = prepare
+        self._validate = validate
 
     async def submit(self, **kwargs: Any) -> SubmitResult:
         return await self.submit_request(SubmitRequest(**kwargs))
@@ -53,14 +62,21 @@ class SubmissionService:
         await self._owner._record_submitted(prepared, message, result)
         return result
 
-    async def _prepare_request(
-        self, request: SubmitRequest
-    ) -> tuple[PreparedSubmission, TaskMessage]:
+    async def _validate_request(self, request: SubmitRequest) -> None:
         if not isinstance(request, SubmitRequest):
             raise ValidationError("submit 只接受 SubmitRequest 或关键字参数")
         ensure_open = getattr(self._owner, "_ensure_open", None)
         if callable(ensure_open):
             ensure_open()
+        if self._validate is not None:
+            result = self._validate(request)
+            if inspect.isawaitable(result):
+                await result
+
+    async def _prepare_request(
+        self, request: SubmitRequest
+    ) -> tuple[PreparedSubmission, TaskMessage]:
+        await self._validate_request(request)
         draft = await self._owner.middleware.apply_submit_interceptors(request)
         return await self._prepare(**_request_kwargs(draft))
 
@@ -78,12 +94,13 @@ class SubmissionService:
                     results.append(BatchSubmitItemResult(index=index, result=result))
             return results
 
-        prepared_messages = [
-            await self._prepare_request(request) for request in messages
-        ]
-        for _, message in prepared_messages:
-            await self._owner.middleware.emit("before_submit", message)
-        distinct_queues = {prepared.queue for prepared, _ in prepared_messages}
+        ensure_open = getattr(self._owner, "_ensure_open", None)
+        if callable(ensure_open):
+            ensure_open()
+        for request in messages:
+            await self._validate_request(request)
+
+        distinct_queues = {request.queue for request in messages}
         owner_capabilities = getattr(self._owner, "capabilities", None)
         if (
             len(distinct_queues) > 1
@@ -94,14 +111,14 @@ class SubmissionService:
                 "当前 backend 不支持跨队列原子 submit_many"
             )
         profiles = {
-            self._owner._queue_submission_profiles.get(prepared.queue, "default")
-            for prepared, _ in prepared_messages
+            self._owner._queue_submission_profiles.get(request.queue, "default")
+            for request in messages
         }
         if len(profiles) > 1:
             raise ValidationError("submit_many 不支持混合 SubmissionStore profile")
-        atomic_results: list[SubmitResult] = []
-        if prepared_messages:
-            store = self._owner._submission_store_for(prepared_messages[0][0].queue)
+        store: _SubmissionStore | None = None
+        if messages:
+            store = self._owner._submission_store_for(messages[0].queue)
             store_capabilities = getattr(store, "capabilities", None)
             if (
                 len(distinct_queues) > 1
@@ -111,6 +128,17 @@ class SubmissionService:
                 raise UnsupportedCapabilityError(
                     "当前 SubmissionStore 不支持跨队列原子 submit_many"
                 )
+
+        prepared_messages: list[tuple[PreparedSubmission, TaskMessage]] = []
+        for request in messages:
+            draft = await self._owner.middleware.apply_submit_interceptors(request)
+            prepared_messages.append(await self._prepare(**_request_kwargs(draft)))
+
+        for _, message in prepared_messages:
+            await self._owner.middleware.emit("before_submit", message)
+        atomic_results: list[SubmitResult] = []
+        if prepared_messages:
+            assert store is not None
             atomic_results = await store.submit_many(
                 [prepared for prepared, _ in prepared_messages]
             )

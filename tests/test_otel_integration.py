@@ -241,6 +241,26 @@ async def test_otel_middleware_propagates_trace_context_and_records_spans_e2e(
 
 
 @pytest.mark.asyncio
+async def test_otel_middleware_does_not_emit_producer_span_when_submit_validation_fails(
+    tmp_path: Path,
+) -> None:
+    exporter = InMemorySpanExporter()
+    tracer_provider = TracerProvider()
+    tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
+    otel = OpenTelemetryMiddleware(tracer_provider=tracer_provider)
+
+    async with SQLiteBroker(
+        tmp_path / "otel-validation.db", middleware=otel
+    ) as broker:
+        with pytest.raises(ValidationError):
+            await broker.submit(queue="jobs", payload={"x": 1}, max_attempts=0)
+        with pytest.raises(ValidationError):
+            await broker.submit(queue="bad queue", payload={"x": 1})
+    tracer_provider.shutdown()
+    assert exporter.get_finished_spans() == ()
+
+
+@pytest.mark.asyncio
 async def test_otel_middleware_records_error_status_and_preserves_worker_semantics(
     tmp_path: Path,
 ) -> None:

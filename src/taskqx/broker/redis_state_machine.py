@@ -72,19 +72,6 @@ class RedisStateMachine:
             return None
         return None
 
-    async def claim_entry(
-        self,
-        queue: str,
-        consumer_id: str,
-        lease_seconds: float,
-        entry_id: str,
-        fields: Mapping[Any, Any],
-    ) -> RedisDelivery | None:
-        delivery, _, _ = await self.claim_entry_outcome(
-            queue, consumer_id, lease_seconds, entry_id, fields
-        )
-        return delivery
-
     async def claim_entry_outcome(
         self,
         queue: str,

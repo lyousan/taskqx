@@ -14,7 +14,13 @@ from typing import Any, Literal, TypeVar, overload
 import aiosqlite
 
 from ..capabilities import BackendCapabilities, SubmissionCapabilities
-from ..config import AutoCleanupConfig, QueueConfig
+from ..config import (
+    AutoCleanupConfig,
+    QueueConfig,
+    resolve_inline_maintenance_enabled,
+    resolve_inline_maintenance_interval_seconds,
+    validate_inline_maintenance_options,
+)
 from ..consistency import ConsistencyIssue, ConsistencyReport, RepairReport
 from ..errors import BrokerClosedError, SerializerUnavailableError, ValidationError
 from ..health import (
@@ -29,7 +35,7 @@ from ..middleware import AroundHandleInterceptor, Middleware
 from ..naming import validate_persistent_name
 from ..observability import EventSink, MetricsSink, metric, queue_event
 from ..pagination import decode_cursor, encode_cursor, validate_page_limit
-from ..payloads import PAYLOAD_UNSET, normalize_payload, reconstruct_payload
+from ..payloads import PAYLOAD_UNSET, reconstruct_payload
 from ..retry import RetryPolicy
 from ..scheduler import BackendScheduler
 from ..serialization import JsonSerializer, Serializer, SerializerRegistry
@@ -38,6 +44,10 @@ from ..submission import (
     SubmissionObserver,
     SubmissionRouter,
     SubmissionService,
+)
+from ..submission.base import (
+    ValidatedSubmissionParameters,
+    validate_submission_request,
 )
 from ..submission.sqlite import SQLiteSubmissionStore as _SQLiteSubmissionStore
 from ..types import (
@@ -54,8 +64,6 @@ from ..types import (
     SubmitResult,
     TaskMessage,
     utc_now,
-    validate_priority,
-    validate_rate_limit_key,
 )
 from ..worker import Handler, QueueSchedulingPolicy, QueueTarget, TaskWorker
 from ._time import datetime_from_timestamp as _datetime
@@ -127,6 +135,8 @@ class SQLiteBroker:
         allow_legacy_names: bool = False,
         scheduler_stale_after: float | timedelta = DEFAULT_SCHEDULER_STALE_AFTER,
         scheduler_error_after: float | timedelta | None = None,
+        inline_maintenance: bool = True,
+        inline_maintenance_interval: float | timedelta = timedelta(0),
     ) -> None:
         if (
             isinstance(default_max_attempts, bool)
@@ -141,6 +151,11 @@ class SQLiteBroker:
             raise ValidationError("default_ack_tombstone_ttl 必须为正数 timedelta")
         if auto_cleanup is not None and not isinstance(auto_cleanup, AutoCleanupConfig):
             raise ValidationError("auto_cleanup 必须是 AutoCleanupConfig 或 None")
+        inline_interval_seconds = validate_inline_maintenance_options(
+            inline_maintenance, inline_maintenance_interval
+        )
+        self._default_inline_maintenance = inline_maintenance
+        self._default_inline_maintenance_interval = inline_interval_seconds
         (
             self._scheduler_stale_after,
             self._scheduler_error_after,
@@ -189,7 +204,9 @@ class SQLiteBroker:
             event_sink=self.event_sink,
             serializer=self._serializer,
         )
-        self._submission_service = SubmissionService(self, self._prepare_submission)
+        self._submission_service = SubmissionService(
+            self, self._prepare_submission, validate=self._validate_submission
+        )
         self._maintenance = SQLiteMaintenance(self)
         self._state_machine = SQLiteStateMachine(self)
         self._closed = False
@@ -390,6 +407,17 @@ class SQLiteBroker:
         config = self._queue_config(queue).auto_cleanup
         return self._default_auto_cleanup if config is None else config
 
+    def _inline_maintenance_enabled(self, queue: str) -> bool:
+        return resolve_inline_maintenance_enabled(
+            self._queue_config(queue), default=self._default_inline_maintenance
+        )
+
+    def _inline_maintenance_interval_seconds(self, queue: str) -> float:
+        return resolve_inline_maintenance_interval_seconds(
+            self._queue_config(queue),
+            default_seconds=self._default_inline_maintenance_interval,
+        )
+
     def _configure_submission_stores(
         self,
         submission_store: Any | None,
@@ -565,6 +593,20 @@ class SQLiteBroker:
 
         return await self.submit(message.clone(**overrides))
 
+    def _validate_submission(
+        self, request: SubmitRequest
+    ) -> ValidatedSubmissionParameters:
+        self._ensure_open()
+        return validate_submission_request(
+            request,
+            validate_queue=self._validate_queue,
+            queue_config=self._queue_config,
+            has_queue_config=request.queue in self._queues,
+            default_dedup_ttl=self._default_dedup_ttl,
+            serializer=self._serializer,
+            ensure_store=self._submission_store_for,
+        )
+
     async def _prepare_submission(
         self,
         *,
@@ -586,36 +628,27 @@ class SQLiteBroker:
         rate_limit_key: str | None = None,
     ) -> tuple[PreparedSubmission, TaskMessage]:
         """校验请求、生成 ID 并序列化；不在此处执行持久化。"""
-        self._ensure_open()
-        self._validate_queue(queue)
-        priority_value = validate_priority(priority)
-        rate_limit_key_value = validate_rate_limit_key(rate_limit_key)
-        if (dedup_key is None) != (dedup_scope is None):
-            raise ValidationError("dedup_key 与 dedup_scope 必须同时提供")
-        config = self._queue_config(queue)
-        ttl = (
-            (
-                config.default_dedup_ttl
-                if queue in self._queues
-                else self._default_dedup_ttl
+        validated = self._validate_submission(
+            SubmitRequest(
+                queue=queue,
+                payload=payload,
+                metadata=metadata,
+                dedup_key=dedup_key,
+                dedup_scope=dedup_scope,
+                dedup_ttl=dedup_ttl,
+                expires_at=expires_at,
+                max_attempts=max_attempts,
+                workflow_id=workflow_id,
+                parent_id=parent_id,
+                delay=delay,
+                payload_type=payload_type,
+                payload_schema_name=payload_schema_name,
+                payload_schema_version=payload_schema_version,
+                priority=priority,
+                rate_limit_key=rate_limit_key,
             )
-            if dedup_ttl is None
-            else dedup_ttl
         )
-        if ttl is not None and not isinstance(ttl, timedelta):
-            raise ValidationError("dedup_ttl 必须是 timedelta")
-        if dedup_key is not None and (ttl is None or ttl.total_seconds() <= 0):
-            raise ValidationError("启用去重时必须提供正数 dedup_ttl 或配置默认值")
-        attempts = max_attempts if max_attempts is not None else config.max_attempts
-        if isinstance(attempts, bool) or not isinstance(attempts, int) or attempts < 1:
-            raise ValidationError("max_attempts 必须大于等于 1")
         now = self._now()
-        if delay is not None and not isinstance(delay, timedelta):
-            raise ValidationError("delay 必须是 timedelta")
-        if delay is not None and delay.total_seconds() < 0:
-            raise ValidationError("delay 不能为负数")
-        if expires_at is not None and expires_at.tzinfo is None:
-            raise ValidationError("expires_at 必须带时区")
         available_at = now + delay if delay and delay.total_seconds() > 0 else None
         if expires_at is not None and _timestamp(expires_at) <= _timestamp(now):
             # 已过期消息仍可审计，但不应先作为 READY 出现。
@@ -624,11 +657,10 @@ class SQLiteBroker:
             initial_status = MessageStatus.DELAYED
         else:
             initial_status = MessageStatus.READY
-        encoded_payload, schema = normalize_payload(payload, payload_type=payload_type)
         message = TaskMessage(
             self._id_factory(),
             queue,
-            encoded_payload,
+            validated.encoded_payload,
             metadata or {},
             dedup_key,
             dedup_scope,
@@ -636,21 +668,14 @@ class SQLiteBroker:
             parent_id,
             now,
             expires_at,
-            attempts,
+            validated.max_attempts,
             available_at,
-            schema.name if schema else payload_schema_name,
-            schema.version if schema else payload_schema_version,
-            priority_value,
-            rate_limit_key_value,
+            validated.schema_name,
+            validated.schema_version,
+            validated.priority,
+            validated.rate_limit_key,
         )
         envelope = self._message_json(message)
-        if (
-            config.max_payload_bytes is not None
-            and len(self._serializer.dumps(encoded_payload)) > config.max_payload_bytes
-        ):
-            raise ValidationError(
-                f"payload 超过 queue {queue!r} 的 max_payload_bytes 限制"
-            )
         prepared = PreparedSubmission(
             message.id,
             queue,
@@ -660,16 +685,18 @@ class SQLiteBroker:
             int(_timestamp(expires_at) * 1000) if expires_at else None,
             dedup_scope,
             dedup_key,
-            int(ttl.total_seconds() * 1000) if ttl else None,
-            attempts,
+            int(validated.dedup_ttl.total_seconds() * 1000)
+            if validated.dedup_ttl
+            else None,
+            validated.max_attempts,
             self._serializer.name,
             self._serializer.version,
             int(_timestamp(available_at) * 1000) if available_at else None,
             workflow_id=message.workflow_id,
             parent_id=message.parent_id,
-            max_queue_size=config.max_queue_size,
-            priority=priority_value,
-            rate_limit_key=rate_limit_key_value,
+            max_queue_size=validated.config.max_queue_size,
+            priority=validated.priority,
+            rate_limit_key=validated.rate_limit_key,
         )
         return prepared, message
 

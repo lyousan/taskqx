@@ -16,7 +16,14 @@ from typing import Any, Literal, overload
 from typing_extensions import Self
 
 from ..capabilities import BackendCapabilities, SubmissionCapabilities
-from ..config import AutoCleanupConfig, QueueConfig, normalize_duration_seconds
+from ..config import (
+    AutoCleanupConfig,
+    QueueConfig,
+    normalize_duration_seconds,
+    resolve_inline_maintenance_enabled,
+    resolve_inline_maintenance_interval_seconds,
+    validate_inline_maintenance_options,
+)
 from ..consistency import (
     ConsistencyIssue,
     ConsistencyReport,
@@ -41,7 +48,7 @@ from ..middleware import AroundHandleInterceptor, Middleware
 from ..naming import validate_persistent_name
 from ..observability import EventSink, MetricsSink, metric, queue_event
 from ..pagination import decode_cursor, encode_cursor, validate_page_limit
-from ..payloads import PAYLOAD_UNSET, normalize_payload, reconstruct_payload
+from ..payloads import PAYLOAD_UNSET, reconstruct_payload
 from ..retry import RetryPolicy
 from ..scheduler import BackendScheduler
 from ..serialization import JsonSerializer, Serializer, SerializerRegistry
@@ -50,6 +57,10 @@ from ..submission import (
     SubmissionObserver,
     SubmissionRouter,
     SubmissionService,
+)
+from ..submission.base import (
+    ValidatedSubmissionParameters,
+    validate_submission_request,
 )
 from ..submission.redis import (
     RedisStringDedupSubmissionStore as _RedisStringDedupSubmissionStore,
@@ -74,8 +85,6 @@ from ..types import (
     SubmitResult,
     TaskMessage,
     utc_now,
-    validate_priority,
-    validate_rate_limit_key,
 )
 from ..worker import Handler, QueueSchedulingPolicy, QueueTarget, TaskWorker
 from ._time import datetime_from_timestamp as _datetime
@@ -211,14 +220,9 @@ class RedisBroker:
             raise ValidationError("auto_cleanup 必须是 AutoCleanupConfig 或 None")
         if not isinstance(cluster_mode, bool):
             raise ValidationError("cluster_mode 必须为 bool")
-        if not isinstance(inline_maintenance, bool):
-            raise ValidationError("inline_maintenance 必须为 bool")
-        inline_interval_seconds = normalize_duration_seconds(
-            inline_maintenance_interval,
-            "inline_maintenance_interval",
-            allow_zero=True,
+        inline_interval_seconds = validate_inline_maintenance_options(
+            inline_maintenance, inline_maintenance_interval
         )
-        assert inline_interval_seconds is not None
         blocking_read_seconds = normalize_duration_seconds(
             blocking_read_timeout,
             "blocking_read_timeout",
@@ -296,7 +300,9 @@ class RedisBroker:
             event_sink=self.event_sink,
             serializer=self._serializer,
         )
-        self._submission_service = SubmissionService(self, self._prepare_submission)
+        self._submission_service = SubmissionService(
+            self, self._prepare_submission, validate=self._validate_submission
+        )
         self._clock_skew_checked = False
         self._sentinel: Any | None = None
         self._ensured_groups: set[tuple[str, str]] = set()
@@ -587,22 +593,15 @@ class RedisBroker:
         return -1.0 if ttl is None else ttl.total_seconds()
 
     def _inline_maintenance_enabled(self, queue: str) -> bool:
-        config = self._queue_config(queue)
-        if config.inline_maintenance is not None:
-            return config.inline_maintenance
-        return self._default_inline_maintenance
+        return resolve_inline_maintenance_enabled(
+            self._queue_config(queue), default=self._default_inline_maintenance
+        )
 
     def _inline_maintenance_interval(self, queue: str) -> float:
-        config = self._queue_config(queue)
-        if config.inline_maintenance_interval is not None:
-            seconds = normalize_duration_seconds(
-                config.inline_maintenance_interval,
-                "QueueConfig.inline_maintenance_interval",
-                allow_zero=True,
-            )
-            assert seconds is not None
-            return seconds
-        return self._default_inline_maintenance_interval
+        return resolve_inline_maintenance_interval_seconds(
+            self._queue_config(queue),
+            default_seconds=self._default_inline_maintenance_interval,
+        )
 
     def _validate_submission_store(self, store: Any) -> None:
         if self._cluster_mode:
@@ -878,6 +877,20 @@ class RedisBroker:
 
         return await self.submit(message.clone(**overrides))
 
+    def _validate_submission(
+        self, request: SubmitRequest
+    ) -> ValidatedSubmissionParameters:
+        self._ensure_open()
+        return validate_submission_request(
+            request,
+            validate_queue=self._validate_queue,
+            queue_config=self._queue_config,
+            has_queue_config=request.queue in self._queues,
+            default_dedup_ttl=self._default_dedup_ttl,
+            serializer=self._serializer,
+            ensure_store=self._submission_store_for,
+        )
+
     async def _prepare_submission(
         self,
         *,
@@ -899,43 +912,32 @@ class RedisBroker:
         rate_limit_key: str | None = None,
     ) -> tuple[PreparedSubmission, TaskMessage]:
         """校验请求、生成 ID 并序列化；不在此处触碰 Redis 状态。"""
-        self._ensure_open()
-        self._validate_queue(queue)
-        priority_value = validate_priority(priority)
-        rate_limit_key_value = validate_rate_limit_key(rate_limit_key)
-        self._submission_store_for(queue)
-        if (dedup_key is None) != (dedup_scope is None):
-            raise ValidationError("dedup_key 与 dedup_scope 必须同时提供")
-        config = self._queue_config(queue)
-        ttl = (
-            (
-                config.default_dedup_ttl
-                if queue in self._queues
-                else self._default_dedup_ttl
+        validated = self._validate_submission(
+            SubmitRequest(
+                queue=queue,
+                payload=payload,
+                metadata=metadata,
+                dedup_key=dedup_key,
+                dedup_scope=dedup_scope,
+                dedup_ttl=dedup_ttl,
+                expires_at=expires_at,
+                max_attempts=max_attempts,
+                workflow_id=workflow_id,
+                parent_id=parent_id,
+                delay=delay,
+                payload_type=payload_type,
+                payload_schema_name=payload_schema_name,
+                payload_schema_version=payload_schema_version,
+                priority=priority,
+                rate_limit_key=rate_limit_key,
             )
-            if dedup_ttl is None
-            else dedup_ttl
         )
-        if ttl is not None and not isinstance(ttl, timedelta):
-            raise ValidationError("dedup_ttl 必须是 timedelta")
-        if dedup_key is not None and (ttl is None or ttl.total_seconds() <= 0):
-            raise ValidationError("启用去重时必须提供正数 dedup_ttl 或配置默认值")
-        attempts = max_attempts if max_attempts is not None else config.max_attempts
-        if isinstance(attempts, bool) or not isinstance(attempts, int) or attempts < 1:
-            raise ValidationError("max_attempts 必须大于等于 1")
         now = await self._now()
-        if delay is not None and not isinstance(delay, timedelta):
-            raise ValidationError("delay 必须是 timedelta")
-        if delay is not None and delay.total_seconds() < 0:
-            raise ValidationError("delay 不能为负数")
-        if expires_at is not None and expires_at.tzinfo is None:
-            raise ValidationError("expires_at 必须带时区")
         available_at = now + delay if delay and delay.total_seconds() > 0 else None
-        encoded_payload, schema = normalize_payload(payload, payload_type=payload_type)
         message = TaskMessage(
             self._id_factory(),
             queue,
-            encoded_payload,
+            validated.encoded_payload,
             metadata or {},
             dedup_key,
             dedup_scope,
@@ -943,21 +945,14 @@ class RedisBroker:
             parent_id,
             now,
             expires_at,
-            attempts,
+            validated.max_attempts,
             available_at,
-            schema.name if schema else payload_schema_name,
-            schema.version if schema else payload_schema_version,
-            priority_value,
-            rate_limit_key_value,
+            validated.schema_name,
+            validated.schema_version,
+            validated.priority,
+            validated.rate_limit_key,
         )
         envelope = self._encode(message)
-        if (
-            config.max_payload_bytes is not None
-            and len(self._serializer.dumps(encoded_payload)) > config.max_payload_bytes
-        ):
-            raise ValidationError(
-                f"payload 超过 queue {queue!r} 的 max_payload_bytes 限制"
-            )
         initial_expired = bool(expires_at and expires_at <= now)
         prepared = PreparedSubmission(
             message.id,
@@ -974,16 +969,18 @@ class RedisBroker:
             int(_timestamp(expires_at) * 1000) if expires_at else None,
             dedup_scope,
             dedup_key,
-            int(ttl.total_seconds() * 1000) if ttl else None,
-            attempts,
+            int(validated.dedup_ttl.total_seconds() * 1000)
+            if validated.dedup_ttl
+            else None,
+            validated.max_attempts,
             self._serializer.name,
             self._serializer.version,
             int(_timestamp(available_at) * 1000) if available_at else None,
             workflow_id=message.workflow_id,
             parent_id=message.parent_id,
-            max_queue_size=config.max_queue_size,
-            priority=priority_value,
-            rate_limit_key=rate_limit_key_value,
+            max_queue_size=validated.config.max_queue_size,
+            priority=validated.priority,
+            rate_limit_key=validated.rate_limit_key,
         )
         return prepared, message
 
@@ -1305,18 +1302,6 @@ class RedisBroker:
         self, queue: str, consumer_id: str, lease_seconds: float
     ) -> RedisDelivery | None:
         return await self._state_machine.claim(queue, consumer_id, lease_seconds)
-
-    async def _claim_entry(
-        self,
-        queue: str,
-        consumer_id: str,
-        lease_seconds: float,
-        entry_id: str,
-        fields: Mapping[Any, Any],
-    ) -> RedisDelivery | None:
-        return await self._state_machine.claim_entry(
-            queue, consumer_id, lease_seconds, entry_id, fields
-        )
 
     async def _claim_entry_outcome(
         self,

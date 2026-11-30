@@ -20,6 +20,7 @@ from .errors import (
     UnsupportedCapabilityError,
     ValidationError,
 )
+from .naming import validate_persistent_name
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -512,7 +513,7 @@ async def _run_scheduler(
     )
     if queues is not None:
         for queue in queues:
-            broker._validate_queue(queue)
+            validate_persistent_name(queue, label="queue")
     scheduler = broker.scheduler(queues=queues, interval=interval)
     if max_ticks is not None:
         ticks = 0

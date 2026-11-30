@@ -26,54 +26,7 @@ from taskqx import (
     UnsupportedCapabilityError,
     ValidationError,
 )
-from taskqx.broker.redis_calls import redis_cluster_slot
-
-
-class _CrossSlotEnforcingProxy:
-    """Test proxy around real Redis that enforces Redis Cluster CROSSSLOT rules."""
-
-    def __init__(self, client: Any) -> None:
-        self._client = client
-
-    @staticmethod
-    def _assert_single_slot(command: str, keys: tuple[Any, ...]) -> None:
-        if len(keys) <= 1:
-            return
-        slots = {redis_cluster_slot(str(key)) for key in keys}
-        if len(slots) > 1:
-            from redis.exceptions import ResponseError
-
-            raise ResponseError(
-                f"CROSSSLOT Keys in request don't hash to the same slot ({command}): {keys!r}"
-            )
-
-    async def eval(self, script: str, numkeys: int, *keys_and_args: Any) -> Any:
-        self._assert_single_slot("EVAL", keys_and_args[:numkeys])
-        return await self._client.eval(script, numkeys, *keys_and_args)
-
-    async def evalsha(self, sha: str, numkeys: int, *keys_and_args: Any) -> Any:
-        self._assert_single_slot("EVALSHA", keys_and_args[:numkeys])
-        return await self._client.evalsha(sha, numkeys, *keys_and_args)
-
-    async def mget(self, keys: Any, *args: Any) -> Any:
-        all_keys = tuple(keys) + tuple(args)
-        self._assert_single_slot("MGET", all_keys)
-        return await self._client.mget(keys, *args)
-
-    async def exists(self, *keys: Any) -> Any:
-        self._assert_single_slot("EXISTS", keys)
-        return await self._client.exists(*keys)
-
-    async def unlink(self, *keys: Any) -> Any:
-        self._assert_single_slot("UNLINK", keys)
-        return await self._client.unlink(*keys)
-
-    async def delete(self, *keys: Any) -> Any:
-        self._assert_single_slot("DEL", keys)
-        return await self._client.delete(*keys)
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._client, name)
+from tests.support import CrossSlotEnforcingProxy, cleanup_redis_namespaces
 
 
 @pytest.mark.asyncio
@@ -166,7 +119,7 @@ async def cluster_broker() -> AsyncIterator[RedisBroker]:
     redis_async = pytest.importorskip("redis.asyncio")
     namespace = f"taskqx-cluster-{uuid4()}"
     raw = redis_async.Redis.from_url("redis://127.0.0.1:6379/2", decode_responses=True)
-    proxy = _CrossSlotEnforcingProxy(raw)
+    proxy = CrossSlotEnforcingProxy(raw)
     broker = RedisBroker(
         proxy,
         namespace=namespace,
@@ -178,16 +131,7 @@ async def cluster_broker() -> AsyncIterator[RedisBroker]:
         yield broker
     finally:
         await broker.close()
-        cleanup = redis_async.Redis.from_url(
-            "redis://127.0.0.1:6379/2", decode_responses=True
-        )
-        try:
-            for pattern in (f"{namespace}:*", f"{{{namespace}:queue:*}}:*"):
-                keys = [key async for key in cleanup.scan_iter(match=pattern)]
-                if keys:
-                    await cleanup.unlink(*keys)
-        finally:
-            await cleanup.aclose()
+        await cleanup_redis_namespaces([namespace])
 
 
 @pytest.mark.asyncio
@@ -561,7 +505,7 @@ async def test_cluster_keyspace_migration_dry_run_apply_resume_and_conflict() ->
 
         # 4. Operate the migrated namespace under Cluster mode + CROSSSLOT enforcement!
         runtime = RedisBroker(
-            _CrossSlotEnforcingProxy(raw),
+            CrossSlotEnforcingProxy(raw),
             namespace=namespace,
             cluster_mode=True,
             pending_recovery_seconds=0.0,
@@ -605,14 +549,7 @@ async def test_cluster_keyspace_migration_dry_run_apply_resume_and_conflict() ->
         await runtime.close()
     finally:
         await standalone.close()
-        cleanup = Redis.from_url("redis://127.0.0.1:6379/2", decode_responses=True)
-        try:
-            for pattern in (f"{namespace}:*", f"{{{namespace}:queue:*}}:*"):
-                keys = [key async for key in cleanup.scan_iter(match=pattern)]
-                if keys:
-                    await cleanup.unlink(*keys)
-        finally:
-            await cleanup.aclose()
+        await cleanup_redis_namespaces([namespace])
 
 
 @pytest.mark.asyncio
@@ -623,7 +560,7 @@ async def test_cluster_scan_handles_mapping_cursors_from_cluster_clients() -> No
     namespace = f"taskqx-cluster-scan-{uuid4()}"
     raw = Redis.from_url("redis://127.0.0.1:6379/2", decode_responses=True)
 
-    class _ClusterScanProxy(_CrossSlotEnforcingProxy):
+    class _ClusterScanProxy(CrossSlotEnforcingProxy):
         async def scan(self, cursor: int = 0, **kwargs: Any) -> tuple[dict[str, int], list[str]]:
             next_cursor, batch = await self._client.scan(cursor=cursor, **kwargs)
             return {"node-0": int(next_cursor)}, list(batch)
@@ -645,14 +582,7 @@ async def test_cluster_scan_handles_mapping_cursors_from_cluster_clients() -> No
         assert await broker.admin.delete_queue("jobs") == 4
     finally:
         await broker.close()
-        cleanup = Redis.from_url("redis://127.0.0.1:6379/2", decode_responses=True)
-        try:
-            for pattern in (f"{namespace}:*", f"{{{namespace}:queue:*}}:*"):
-                keys = [key async for key in cleanup.scan_iter(match=pattern)]
-                if keys:
-                    await cleanup.unlink(*keys)
-        finally:
-            await cleanup.aclose()
+        await cleanup_redis_namespaces([namespace])
 
 
 @pytest.mark.asyncio
@@ -670,7 +600,7 @@ async def test_cluster_migration_preserves_paused_queue_meta() -> None:
         assert await standalone.is_queue_paused("jobs") is True
 
         cluster_migrator = RedisBroker(
-            _CrossSlotEnforcingProxy(raw), namespace=namespace, cluster_mode=True
+            CrossSlotEnforcingProxy(raw), namespace=namespace, cluster_mode=True
         )
         dry = await cluster_migrator.migrate_keyspace(dry_run=True, target_version="3")
         assert not dry.conflicts
@@ -689,11 +619,4 @@ async def test_cluster_migration_preserves_paused_queue_meta() -> None:
         await cluster_migrator.close()
     finally:
         await standalone.close()
-        cleanup = Redis.from_url("redis://127.0.0.1:6379/2", decode_responses=True)
-        try:
-            for pattern in (f"{namespace}:*", f"{{{namespace}:queue:*}}:*"):
-                keys = [key async for key in cleanup.scan_iter(match=pattern)]
-                if keys:
-                    await cleanup.unlink(*keys)
-        finally:
-            await cleanup.aclose()
+        await cleanup_redis_namespaces([namespace])

@@ -5,7 +5,7 @@ from __future__ import annotations
 import inspect
 import logging
 from collections.abc import Awaitable, Callable, Iterable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from datetime import datetime
 from types import MappingProxyType
 from typing import Any
@@ -73,6 +73,33 @@ def _freeze_request_metadata(request: SubmitRequest) -> SubmitRequest:
     if isinstance(request.metadata, MappingProxyType):
         return request
     return replace(request, metadata=MappingProxyType(dict(request.metadata)))
+
+
+_IMMUTABLE_SUBMIT_FIELDS = tuple(
+    field.name for field in fields(SubmitRequest) if field.name != "metadata"
+)
+
+
+def _ensure_only_metadata_changed(
+    original: SubmitRequest, updated: SubmitRequest
+) -> None:
+    for field_name in _IMMUTABLE_SUBMIT_FIELDS:
+        before = getattr(original, field_name)
+        after = getattr(updated, field_name)
+        if before is after:
+            continue
+        if isinstance(before, bool) != isinstance(after, bool):
+            raise ValidationError(
+                f"submit interceptor 仅允许修改 metadata，不允许修改 {field_name}"
+            )
+        try:
+            changed = bool(before != after)
+        except TypeError:
+            changed = True
+        if changed:
+            raise ValidationError(
+                f"submit interceptor 仅允许修改 metadata，不允许修改 {field_name}"
+            )
 
 
 def _unfreeze_request_metadata(request: SubmitRequest) -> SubmitRequest:
@@ -143,6 +170,11 @@ class Middleware:
 
         self._hooks.setdefault(event, []).append(hook)
 
+    def has_hooks(self, event: str) -> bool:
+        """返回指定事件是否已注册至少一个只读钩子。"""
+
+        return bool(self._hooks.get(event))
+
     def add_submit_interceptor(self, interceptor: SubmitInterceptor) -> None:
         """注册一个在 envelope 序列化前执行的提交拦截器。"""
 
@@ -175,6 +207,7 @@ class Middleware:
                 continue
             if not isinstance(updated, SubmitRequest):
                 raise ValidationError("submit interceptor 必须返回 SubmitRequest 或 None")
+            _ensure_only_metadata_changed(current, updated)
             current = _freeze_request_metadata(updated)
         return _unfreeze_request_metadata(current)
 

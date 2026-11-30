@@ -28,9 +28,9 @@ from taskqx import (
     TaskqxEvent,
     ValidationError,
 )
-from taskqx.broker.redis_calls import redis_cluster_slot
 from taskqx.submission.base import PreparedSubmission
 from taskqx.types import utc_now
+from tests.support import CrossSlotEnforcingProxy, cleanup_redis_namespaces
 
 Broker = SQLiteBroker | RedisBroker
 
@@ -38,53 +38,6 @@ Broker = SQLiteBroker | RedisBroker
 async def _next_delivery(consumer: Any, *, timeout: float = 2.0) -> TaskDelivery:
     delivery: TaskDelivery = await asyncio.wait_for(consumer.__anext__(), timeout=timeout)
     return delivery
-
-
-class _CrossSlotEnforcingProxy:
-    """Proxy enforcing Redis Cluster single-slot rules on multi-key commands."""
-
-    def __init__(self, client: Any) -> None:
-        self._client = client
-
-    @staticmethod
-    def _assert_single_slot(command: str, keys: tuple[Any, ...]) -> None:
-        if len(keys) <= 1:
-            return
-        slots = {redis_cluster_slot(str(key)) for key in keys}
-        if len(slots) > 1:
-            from redis.exceptions import ResponseError
-
-            raise ResponseError(
-                f"CROSSSLOT Keys in request don't hash to the same slot ({command}): {keys!r}"
-            )
-
-    async def eval(self, script: str, numkeys: int, *keys_and_args: Any) -> Any:
-        self._assert_single_slot("EVAL", keys_and_args[:numkeys])
-        return await self._client.eval(script, numkeys, *keys_and_args)
-
-    async def evalsha(self, sha: str, numkeys: int, *keys_and_args: Any) -> Any:
-        self._assert_single_slot("EVALSHA", keys_and_args[:numkeys])
-        return await self._client.evalsha(sha, numkeys, *keys_and_args)
-
-    async def mget(self, keys: Any, *args: Any) -> Any:
-        all_keys = tuple(keys) + tuple(args)
-        self._assert_single_slot("MGET", all_keys)
-        return await self._client.mget(keys, *args)
-
-    async def exists(self, *keys: Any) -> Any:
-        self._assert_single_slot("EXISTS", keys)
-        return await self._client.exists(*keys)
-
-    async def unlink(self, *keys: Any) -> Any:
-        self._assert_single_slot("UNLINK", keys)
-        return await self._client.unlink(*keys)
-
-    async def delete(self, *keys: Any) -> Any:
-        self._assert_single_slot("DEL", keys)
-        return await self._client.delete(*keys)
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._client, name)
 
 
 @pytest.fixture(
@@ -129,7 +82,7 @@ async def make_broker(
         clients.append(raw_client)
         client: Any = raw_client
         if backend == "redis-cluster":
-            client = _CrossSlotEnforcingProxy(raw_client)
+            client = CrossSlotEnforcingProxy(raw_client)
             kwargs.setdefault("cluster_mode", True)
         instance = RedisBroker(client, namespace=namespace, **kwargs)
         created.append(instance)
@@ -142,19 +95,7 @@ async def make_broker(
             await instance.close()
         for raw_client in clients:
             await raw_client.aclose()
-        if namespaces:
-            redis_async = pytest.importorskip("redis.asyncio")
-            cleanup = redis_async.Redis.from_url(
-                "redis://127.0.0.1:6379/2", decode_responses=True
-            )
-            try:
-                for ns in namespaces:
-                    for pattern in (f"{ns}:*", f"{{{ns}:queue:*}}:*"):
-                        keys = [key async for key in cleanup.scan_iter(match=pattern)]
-                        if keys:
-                            await cleanup.unlink(*keys)
-            finally:
-                await cleanup.aclose()
+        await cleanup_redis_namespaces(namespaces)
 
 
 @pytest.mark.asyncio
