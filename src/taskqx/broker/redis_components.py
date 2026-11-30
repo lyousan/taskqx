@@ -109,6 +109,7 @@ class _RedisQueueReader:
         self._waiters: deque[
             asyncio.Future[tuple[str, Mapping[Any, Any]] | None]
         ] = deque()
+        self._ready_waiters: deque[asyncio.Future[None]] = deque()
         self._consumer_waiters: dict[
             RedisConsumer, asyncio.Future[tuple[str, Mapping[Any, Any]] | None]
         ] = {}
@@ -118,6 +119,12 @@ class _RedisQueueReader:
         self._closed = False
         self._task: asyncio.Task[None] | None = None
         broker._register_queue_reader(self)
+
+    def has_ready_entries(self) -> bool:
+        return bool(self._ready_entries)
+
+    def pop_ready_entry(self) -> tuple[str, Mapping[Any, Any]] | None:
+        return self._ready_entries.popleft() if self._ready_entries else None
 
     def attach(self, consumer: RedisConsumer) -> None:
         if not self._closed:
@@ -131,18 +138,34 @@ class _RedisQueueReader:
         if not self._consumers:
             await self.close()
 
+    @staticmethod
+    def _resolve_waiters(
+        waiters: deque[asyncio.Future[Any]], *, error: BaseException | None = None
+    ) -> None:
+        while waiters:
+            waiter = waiters.popleft()
+            if not waiter.done():
+                if error is not None:
+                    waiter.set_exception(error)
+                else:
+                    waiter.set_result(None)
+
+    @staticmethod
+    def _prune_live_waiters(waiters: deque[asyncio.Future[Any]]) -> int:
+        if not waiters:
+            return 0
+        kept: deque[asyncio.Future[Any]] = deque(w for w in waiters if not w.done())
+        waiters.clear()
+        waiters.extend(kept)
+        return len(waiters)
+
     async def close(self, *, error: BaseException | None = None) -> None:
         if not self._closed:
             self._closed = True
             self._closed_event.set()
             self._wake_event.set()
-            while self._waiters:
-                waiter = self._waiters.popleft()
-                if not waiter.done():
-                    if error is not None:
-                        waiter.set_exception(error)
-                    else:
-                        waiter.set_result(None)
+            self._resolve_waiters(self._waiters, error=error)
+            self._resolve_waiters(self._ready_waiters, error=error)
             self._consumer_waiters.clear()
             self._ready_entries.clear()
         task = self._task
@@ -153,16 +176,14 @@ class _RedisQueueReader:
                 await task
         self._broker._unregister_queue_reader(self)
 
+    def _live_acquire_waiter_count(self) -> int:
+        return self._prune_live_waiters(self._waiters)
+
+    def _live_ready_waiter_count(self) -> int:
+        return self._prune_live_waiters(self._ready_waiters)
+
     def _live_waiter_count(self) -> int:
-        if not self._waiters:
-            return 0
-        kept: deque[asyncio.Future[tuple[str, Mapping[Any, Any]] | None]] = deque()
-        while self._waiters:
-            waiter = self._waiters.popleft()
-            if not waiter.done():
-                kept.append(waiter)
-        self._waiters = kept
-        return len(self._waiters)
+        return self._live_acquire_waiter_count() + self._live_ready_waiter_count()
 
     def _pop_live_waiter(
         self,
@@ -173,11 +194,12 @@ class _RedisQueueReader:
                 return waiter
         return None
 
+    def _notify_ready_waiters(self) -> None:
+        self._resolve_waiters(self._ready_waiters)
+
     def _fail_waiters(self, exc: BaseException) -> None:
-        while self._waiters:
-            waiter = self._waiters.popleft()
-            if not waiter.done():
-                waiter.set_exception(exc)
+        self._resolve_waiters(self._waiters, error=exc)
+        self._resolve_waiters(self._ready_waiters, error=exc)
 
     def _compute_block_ms(self) -> int:
         max_block_s = self._broker._blocking_read_timeout_seconds
@@ -192,6 +214,25 @@ class _RedisQueueReader:
         else:
             wait_s = min(max_block_s, remaining)
         return max(1, math.ceil(wait_s * 1000))
+
+    async def wait_ready(self) -> None:
+        """Wait until this queue has buffered or newly arrived ready entries."""
+        if self._closed or self._ready_entries:
+            return
+        if self._task is None:
+            self._task = asyncio.create_task(
+                self._run(), name=f"taskqx:reader:{self.queue}"
+            )
+        loop = asyncio.get_running_loop()
+        waiter: asyncio.Future[None] = loop.create_future()
+        self._ready_waiters.append(waiter)
+        self._wake_event.set()
+        try:
+            await waiter
+        finally:
+            if waiter.cancelled():
+                with contextlib.suppress(ValueError):
+                    self._ready_waiters.remove(waiter)
 
     async def acquire_entry(
         self, consumer: RedisConsumer
@@ -238,15 +279,25 @@ class _RedisQueueReader:
                     pause_sleep = max(self._poll_interval, 0.01)
                     await _wait_event_or_timeout(self._closed_event, pause_sleep)
                     continue
-                waiting = self._live_waiter_count()
-                if waiting == 0:
+                if self._ready_entries:
+                    while self._ready_entries:
+                        waiter = self._pop_live_waiter()
+                        if waiter is None:
+                            break
+                        waiter.set_result(self._ready_entries.popleft())
+                    if self._ready_entries:
+                        self._notify_ready_waiters()
+                    continue
+                live_acquire = self._live_acquire_waiter_count()
+                live_ready = self._live_ready_waiter_count()
+                if live_acquire + live_ready == 0:
                     continue
                 block_ms = self._compute_block_ms()
                 started_mono = time.monotonic()
                 received = await self._broker._xreadgroup_with_group(
                     self.queue,
                     self._reader_consumer_id,
-                    count=waiting,
+                    count=max(1, live_acquire),
                     block=block_ms,
                 )
             except asyncio.CancelledError:
@@ -269,6 +320,8 @@ class _RedisQueueReader:
                         waiter.set_result(item)
                     elif not self._closed:
                         self._ready_entries.append(item)
+                if self._ready_entries:
+                    self._notify_ready_waiters()
                 continue
 
             # Guard against fake/mock clients whose xreadgroup returns [] immediately.
@@ -324,6 +377,51 @@ class RedisConsumer:
     def __aiter__(self) -> AsyncIterator[RedisDelivery]:
         return self
 
+    async def _single_shot_claim(self) -> RedisDelivery | None:
+        # Isolate single-shot _claim in its own task so Python 3.10's
+        # asyncio.wait_for inside redis-py cannot swallow outer cancellation.
+        claim_task = asyncio.create_task(
+            self._broker._claim(
+                self.queue, self.consumer_id, self.options.lease_seconds
+            )
+        )
+        try:
+            await asyncio.wait({claim_task})
+        except asyncio.CancelledError:
+            if not claim_task.done():
+                claim_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await claim_task
+            elif not claim_task.cancelled():
+                _ = claim_task.exception()
+            raise
+        return claim_task.result()
+
+    async def _claim_once(self) -> RedisDelivery | None:
+        if self._closed:
+            raise StopAsyncIteration
+        coordinator = self._coordinator
+        if coordinator is not None and coordinator.has_ready_entries():
+            self._broker._ensure_open()
+            if self._broker._maintenance.should_run_inline_maintenance(self.queue):
+                await self._broker._maintenance.run(self.queue, inline=True)
+            if await self._broker.is_queue_paused(self.queue):
+                return None
+            while (item := coordinator.pop_ready_entry()) is not None:
+                entry_id, fields = item
+                delivery, throttled_reason, _ = await self._broker._claim_entry_outcome(
+                    self.queue,
+                    self.consumer_id,
+                    self.options.lease_seconds,
+                    entry_id,
+                    fields,
+                )
+                if delivery is not None:
+                    return delivery
+                if throttled_reason == "max_concurrency":
+                    return None
+        return await self._single_shot_claim()
+
     async def __anext__(self) -> RedisDelivery:
         while not self._closed:
             if self._coordinator is not None:
@@ -345,24 +443,7 @@ class RedisConsumer:
                     if await _wait_event_or_timeout(self._closed_event, delay):
                         break
                 continue
-            # Isolate single-shot _claim in its own task so Python 3.10's
-            # asyncio.wait_for inside redis-py cannot swallow outer cancellation.
-            claim_task = asyncio.create_task(
-                self._broker._claim(
-                    self.queue, self.consumer_id, self.options.lease_seconds
-                )
-            )
-            try:
-                await asyncio.wait({claim_task})
-            except asyncio.CancelledError:
-                if not claim_task.done():
-                    claim_task.cancel()
-                    with contextlib.suppress(BaseException):
-                        await claim_task
-                elif not claim_task.cancelled():
-                    _ = claim_task.exception()
-                raise
-            delivery = claim_task.result()
+            delivery = await self._single_shot_claim()
             if delivery is not None:
                 return delivery
             if self._closed:

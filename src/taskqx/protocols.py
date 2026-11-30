@@ -28,7 +28,7 @@ from .types import (
 if TYPE_CHECKING:
     from .middleware import AroundHandleInterceptor
     from .retry import RetryPolicy
-    from .worker import Handler, TaskWorker
+    from .worker import Handler, QueueSchedulingPolicy, QueueTarget, TaskWorker
 
 
 class TaskDelivery(Protocol):
@@ -120,7 +120,7 @@ class TaskBroker(Protocol):
     ) -> TaskConsumer: ...
     def worker(
         self,
-        queue: str,
+        queue: QueueTarget,
         handler: Handler,
         *,
         concurrency: int | None = None,
@@ -131,10 +131,11 @@ class TaskBroker(Protocol):
         payload_type: type[Any] | None = None,
         handler_timeout: float | timedelta | None = None,
         around_handle: Iterable[AroundHandleInterceptor] | None = None,
+        scheduling_policy: QueueSchedulingPolicy | str | None = None,
     ) -> TaskWorker: ...
     async def run(
         self,
-        queue: str,
+        queue: QueueTarget,
         handler: Handler,
         *,
         concurrency: int | None = None,
@@ -147,6 +148,7 @@ class TaskBroker(Protocol):
         shutdown_timeout: float | timedelta | None = None,
         handle_signals: bool = False,
         around_handle: Iterable[AroundHandleInterceptor] | None = None,
+        scheduling_policy: QueueSchedulingPolicy | str | None = None,
     ) -> None: ...
     async def inspect(self, queue: str) -> QueueStats: ...
     async def inspect_message(self, message_id: str) -> TaskMessage | None: ...

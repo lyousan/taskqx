@@ -57,7 +57,7 @@ from ..types import (
     validate_priority,
     validate_rate_limit_key,
 )
-from ..worker import Handler, TaskWorker
+from ..worker import Handler, QueueSchedulingPolicy, QueueTarget, TaskWorker
 from ._time import datetime_from_timestamp as _datetime
 from ._time import new_id as _new_id
 from ._time import timestamp as _timestamp
@@ -825,7 +825,7 @@ class SQLiteBroker:
 
     def worker(
         self,
-        queue: str,
+        queue: QueueTarget,
         handler: Handler,
         *,
         concurrency: int | None = None,
@@ -836,34 +836,36 @@ class SQLiteBroker:
         payload_type: type[Any] | None = None,
         handler_timeout: float | timedelta | None = None,
         around_handle: Iterable[AroundHandleInterceptor] | None = None,
+        scheduling_policy: QueueSchedulingPolicy | str | None = None,
     ) -> TaskWorker:
         """创建一个真正受 ``concurrency`` 限制的 Worker。"""
-        selected = options or ConsumerOptions(
-            lease_seconds=self._queue_config(queue).lease.total_seconds()
+        effective_concurrency = (
+            concurrency
+            if concurrency is not None
+            else (
+                options.concurrency
+                if options is not None
+                else ConsumerOptions().concurrency
+            )
         )
-        if retry_policy is None and queue in self._queues:
-            retry_policy = self._queue_config(queue).retry_policy
-        if handler_timeout is None and queue in self._queues:
-            handler_timeout = self._queue_config(queue).handler_timeout
         return TaskWorker(
             self,
             queue,
             handler,
-            concurrency=concurrency
-            if concurrency is not None
-            else selected.concurrency,
+            concurrency=effective_concurrency,
             consumer_id=consumer_id,
-            options=selected,
+            options=options,
             retry_policy=retry_policy,
             heartbeat_seconds=heartbeat_seconds,
             payload_type=payload_type,
             handler_timeout=handler_timeout,
             around_handle=around_handle,
+            scheduling_policy=scheduling_policy,
         )
 
     async def run(
         self,
-        queue: str,
+        queue: QueueTarget,
         handler: Handler,
         *,
         concurrency: int | None = None,
@@ -876,6 +878,7 @@ class SQLiteBroker:
         shutdown_timeout: float | timedelta | None = None,
         handle_signals: bool = False,
         around_handle: Iterable[AroundHandleInterceptor] | None = None,
+        scheduling_policy: QueueSchedulingPolicy | str | None = None,
     ) -> None:
         """运行 Worker，直到调用方取消任务、收到停机信号或调用 Worker.close()。"""
         await self.worker(
@@ -889,6 +892,7 @@ class SQLiteBroker:
             payload_type=payload_type,
             handler_timeout=handler_timeout,
             around_handle=around_handle,
+            scheduling_policy=scheduling_policy,
         ).run(shutdown_timeout=shutdown_timeout, handle_signals=handle_signals)
 
     async def _claim(

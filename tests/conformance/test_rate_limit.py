@@ -643,3 +643,49 @@ async def test_max_concurrency_caps_global_inflight_across_concurrent_workers(
         finally:
             await c1.close()
         assert (await broker1.check_consistency("combo")).consistent
+
+
+@pytest.mark.asyncio
+async def test_multi_queue_worker_does_not_starve_healthy_queue_when_peer_rate_limited(
+    make_broker: Callable[..., Broker],
+) -> None:
+    async with make_broker(
+        queues={
+            "capped": QueueConfig(
+                rate_limit=RateLimitConfig(rate_per_second=0.5, burst=1)
+            ),
+            "healthy": QueueConfig(),
+        }
+    ) as broker:
+        await broker.submit_many(
+            [SubmitRequest(queue="capped", payload={"i": i}) for i in range(4)]
+        )
+        await broker.submit_many(
+            [SubmitRequest(queue="healthy", payload={"i": i}) for i in range(4)]
+        )
+        seen: list[tuple[str, int]] = []
+        healthy_done = asyncio.Event()
+
+        async def handler(msg: TaskMessage) -> None:
+            seen.append((msg.queue, int(msg.payload["i"])))
+            if sum(1 for q, _ in seen if q == "healthy") == 4:
+                healthy_done.set()
+
+        worker = broker.worker(
+            ["capped", "healthy"],
+            handler,
+            scheduling_policy="strict_priority",
+            concurrency=2,
+            options=ConsumerOptions(lease_seconds=10.0, poll_interval=0.01),
+        )
+        await worker.start()
+        try:
+            await asyncio.wait_for(healthy_done.wait(), timeout=1.0)
+        finally:
+            await asyncio.wait_for(worker.close(), timeout=2.0)
+
+        assert sum(1 for q, _ in seen if q == "healthy") == 4
+        assert sum(1 for q, _ in seen if q == "capped") == 1
+        assert (await broker.inspect("capped")).delayed == 3
+        assert (await broker.check_consistency("capped")).consistent
+        assert (await broker.check_consistency("healthy")).consistent
