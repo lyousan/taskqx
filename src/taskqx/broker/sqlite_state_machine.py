@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 import aiosqlite
 
 from ..errors import LeaseLostError, ValidationError
-from ..observability import event, metric
+from ..observability import event, metric, queue_wait_seconds
 from ..types import CancelResult, FinishOutcome, MessageStatus
 from ._time import datetime_from_timestamp as _datetime
 from ._time import timestamp as _timestamp
@@ -110,6 +110,12 @@ class SQLiteStateMachine:
         )
         await broker.middleware.emit("after_claim", delivery)
         await metric(broker.metrics, "claimed_total", queue=queue)
+        await metric(
+            broker.metrics,
+            "queue_wait_duration",
+            queue_wait_seconds(delivery.claimed_at, message),
+            queue=queue,
+        )
         await event(
             broker.middleware,
             "claimed",

@@ -6,7 +6,7 @@ import logging
 from typing import TYPE_CHECKING
 
 from ..observability import event as emit_event
-from ..observability import metric
+from ..observability import metric, queue_wait_seconds
 from ..types import FinishOutcome, MessageStatus
 
 if TYPE_CHECKING:
@@ -26,6 +26,12 @@ class RedisObservability:
         broker = self._broker
         await broker.middleware.emit("after_claim", delivery)
         await metric(broker.metrics, "claimed_total", queue=delivery.message.queue)
+        await metric(
+            broker.metrics,
+            "queue_wait_duration",
+            queue_wait_seconds(delivery.claimed_at, delivery.message),
+            queue=delivery.message.queue,
+        )
         await emit_event(
             broker.middleware,
             "claimed",
