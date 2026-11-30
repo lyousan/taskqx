@@ -97,6 +97,7 @@ class TaskWorker:
             else base.lease_seconds / 3
         )
         self.concurrency, self._closed = concurrency, False
+        self._in_flight = 0
         self._stop_event = asyncio.Event()
         self._closing_started = False
         self._closing_done = asyncio.Event()
@@ -128,12 +129,21 @@ class TaskWorker:
         broker_interceptors = getattr(middleware, "around_handle_interceptors", ())
         return (*broker_interceptors, *self._around_handle)
 
+    async def _emit_in_flight(self) -> None:
+        await metric(
+            getattr(self._broker, "metrics", None),
+            "worker_in_flight",
+            float(self._in_flight),
+            queue=self.queue,
+        )
+
     async def start(self) -> None:
         """启动固定数量的领取循环。重复调用是幂等的。"""
         if self._closed:
             raise ValidationError("已关闭的 Worker 不能重新启动")
         if self._tasks:
             return
+        await self._emit_in_flight()
         for index in range(self.concurrency):
             consumer_id = (
                 None
@@ -380,9 +390,12 @@ class TaskWorker:
                 await task
 
     async def _handle(self, delivery: TaskDelivery) -> None:
-        heartbeat = asyncio.create_task(self._heartbeat(delivery))
+        self._in_flight += 1
+        heartbeat: asyncio.Task[None] | None = None
         handler_task: asyncio.Task[None] | None = None
         try:
+            await self._emit_in_flight()
+            heartbeat = asyncio.create_task(self._heartbeat(delivery))
             started_at = time.perf_counter()
             interceptors = self._effective_around_handle()
             message = delivery.message
@@ -476,7 +489,12 @@ class TaskWorker:
                     queue=self.queue,
                 )
         finally:
-            await self._stop_heartbeat(heartbeat)
+            self._in_flight -= 1
+            try:
+                if heartbeat is not None:
+                    await self._stop_heartbeat(heartbeat)
+            finally:
+                await self._emit_in_flight()
 
     async def _run_terminal(
         self,
