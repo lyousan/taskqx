@@ -9,11 +9,16 @@ from typing import TYPE_CHECKING, Any
 
 import aiosqlite
 
-from ..admin import resolve_replay_dedup_mode
-from ..errors import ValidationError
+from ..admin import (
+    resolve_replay_dedup_mode,
+    validate_batch_filters,
+    validate_replay_dedup_options,
+)
+from ..errors import SerializerUnavailableError, ValidationError
 from ..pagination import decode_cursor, encode_cursor, validate_page_limit
 from ..payloads import PAYLOAD_UNSET
 from ..types import (
+    AdminBatchResult,
     DeadLetter,
     ExpiredMessage,
     MessageStatus,
@@ -185,24 +190,429 @@ class SQLiteAdmin:
         return rows[:limit], next_cursor, int(total_row[0])
 
     async def delete_dead_letter(self, queue: str, message_id: str) -> bool:
-        await self._broker.start()
-        async with self._broker._lock:
-            assert self._broker._connection is not None
-            cursor = await self._broker._connection.execute(
-                "DELETE FROM dead_letters WHERE queue=? AND message_id=?",
-                (queue, message_id),
-            )
-            return cursor.rowcount > 0
+        """Atomically delete one DLQ audit row and its dead-lettered message record."""
+        return await self._delete_audit_entry(
+            queue,
+            message_id,
+            table="dead_letters",
+            expected_status=MessageStatus.DEAD_LETTERED,
+        )
 
     async def delete_expired(self, queue: str, message_id: str) -> bool:
+        """Atomically delete one EQ audit row and its expired message record."""
+        return await self._delete_audit_entry(
+            queue,
+            message_id,
+            table="expired_messages",
+            expected_status=MessageStatus.EXPIRED,
+        )
+
+    async def _delete_audit_entry(
+        self,
+        queue: str,
+        message_id: str,
+        *,
+        table: str,
+        expected_status: MessageStatus,
+    ) -> bool:
+        self._broker._validate_queue(queue)
+        if not isinstance(message_id, str):
+            raise ValidationError("message_id 必须是字符串")
+        if not message_id:
+            return False
         await self._broker.start()
         async with self._broker._lock:
             assert self._broker._connection is not None
-            cursor = await self._broker._connection.execute(
-                "DELETE FROM expired_messages WHERE queue=? AND message_id=?",
-                (queue, message_id),
+            cursor = await self._broker._connection.cursor()
+            await cursor.execute("BEGIN IMMEDIATE")
+            try:
+                await cursor.execute(
+                    f"DELETE FROM {table} WHERE queue=? AND message_id=?",
+                    (queue, message_id),
+                )
+                deleted = cursor.rowcount > 0
+                if deleted:
+                    await cursor.execute(
+                        "DELETE FROM messages WHERE id=? AND queue=? AND status=?",
+                        (message_id, queue, expected_status.value),
+                    )
+                await cursor.execute("COMMIT")
+            except Exception:
+                await cursor.execute("ROLLBACK")
+                raise
+        return deleted
+
+    async def purge_dead_letters(
+        self,
+        queue: str,
+        *,
+        error_type: str | None = None,
+        workflow_id: str | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        limit: int = 100,
+        dry_run: bool = True,
+    ) -> AdminBatchResult:
+        """Preview or permanently purge bounded matching DLQ records."""
+        return await self._purge_audit(
+            queue,
+            table="dead_letters",
+            time_col="failed_at",
+            expected_status=MessageStatus.DEAD_LETTERED,
+            error_type=error_type,
+            workflow_id=workflow_id,
+            since=since,
+            until=until,
+            limit=limit,
+            dry_run=dry_run,
+        )
+
+    async def purge_expired(
+        self,
+        queue: str,
+        *,
+        error_type: str | None = None,
+        workflow_id: str | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        limit: int = 100,
+        dry_run: bool = True,
+    ) -> AdminBatchResult:
+        """Preview or permanently purge bounded matching EQ records."""
+        return await self._purge_audit(
+            queue,
+            table="expired_messages",
+            time_col="expired_at",
+            expected_status=MessageStatus.EXPIRED,
+            error_type=error_type,
+            workflow_id=workflow_id,
+            since=since,
+            until=until,
+            limit=limit,
+            dry_run=dry_run,
+        )
+
+    async def _select_batch_ids(
+        self,
+        cursor: aiosqlite.Cursor,
+        queue: str,
+        *,
+        table: str,
+        time_col: str,
+        expected_status: MessageStatus,
+        error_type: str | None,
+        workflow_id: str | None,
+        since: datetime | None,
+        until: datetime | None,
+        limit: int,
+    ) -> list[str]:
+        if error_type is not None and table != "dead_letters":
+            return []
+        clauses = ["r.queue=?", "m.status=?"]
+        params: list[Any] = [queue, expected_status.value]
+        if error_type is not None:
+            clauses.append("r.error_type=?")
+            params.append(error_type)
+        if workflow_id is not None:
+            clauses.append("m.workflow_id=?")
+            params.append(workflow_id)
+        if since is not None:
+            clauses.append(f"r.{time_col}>=?")
+            params.append(_timestamp(since))
+        if until is not None:
+            clauses.append(f"r.{time_col}<=?")
+            params.append(_timestamp(until))
+        sql = (
+            f"SELECT r.message_id FROM {table} r JOIN messages m ON m.id=r.message_id "
+            f"WHERE {' AND '.join(clauses)} ORDER BY r.{time_col} ASC, r.message_id ASC LIMIT ?"
+        )
+        rows = await (await cursor.execute(sql, (*params, limit))).fetchall()
+        return [str(row["message_id"]) for row in rows]
+
+    async def _purge_audit(
+        self,
+        queue: str,
+        *,
+        table: str,
+        time_col: str,
+        expected_status: MessageStatus,
+        error_type: str | None,
+        workflow_id: str | None,
+        since: datetime | None,
+        until: datetime | None,
+        limit: int,
+        dry_run: bool,
+    ) -> AdminBatchResult:
+        self._broker._validate_queue(queue)
+        limit = validate_batch_filters(
+            error_type=error_type,
+            workflow_id=workflow_id,
+            since=since,
+            until=until,
+            limit=limit,
+            dry_run=dry_run,
+        )
+        await self._broker.start()
+        async with self._broker._lock:
+            assert self._broker._connection is not None
+            cursor = await self._broker._connection.cursor()
+            if dry_run:
+                matched = await self._select_batch_ids(
+                    cursor,
+                    queue,
+                    table=table,
+                    time_col=time_col,
+                    expected_status=expected_status,
+                    error_type=error_type,
+                    workflow_id=workflow_id,
+                    since=since,
+                    until=until,
+                    limit=limit,
+                )
+                return AdminBatchResult(
+                    queue=queue,
+                    dry_run=True,
+                    matched=len(matched),
+                    processed=0,
+                    skipped=0,
+                    errors=(),
+                    message_ids=tuple(matched),
+                )
+            await cursor.execute("BEGIN IMMEDIATE")
+            try:
+                matched = await self._select_batch_ids(
+                    cursor,
+                    queue,
+                    table=table,
+                    time_col=time_col,
+                    expected_status=expected_status,
+                    error_type=error_type,
+                    workflow_id=workflow_id,
+                    since=since,
+                    until=until,
+                    limit=limit,
+                )
+                if matched:
+                    await cursor.executemany(
+                        f"DELETE FROM {table} WHERE queue=? AND message_id=?",
+                        [(queue, mid) for mid in matched],
+                    )
+                    await cursor.executemany(
+                        "DELETE FROM messages WHERE id=? AND queue=? AND status=?",
+                        [(mid, queue, expected_status.value) for mid in matched],
+                    )
+                await cursor.execute("COMMIT")
+            except Exception:
+                await cursor.execute("ROLLBACK")
+                raise
+        return AdminBatchResult(
+            queue=queue,
+            dry_run=False,
+            matched=len(matched),
+            processed=len(matched),
+            skipped=0,
+            errors=(),
+            message_ids=tuple(matched),
+        )
+
+    async def replay_dead_letters(
+        self,
+        queue: str,
+        *,
+        error_type: str | None = None,
+        workflow_id: str | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        limit: int = 100,
+        dry_run: bool = True,
+        reset_attempt: bool = True,
+        target_queue: str | None = None,
+        reuse_dedup: bool | None = None,
+        dedup_mode: str | None = None,
+        dedup_scope: str | None = None,
+        dedup_key: str | None = None,
+        dedup_ttl: timedelta | None = None,
+    ) -> AdminBatchResult:
+        """Preview or replay bounded matching DLQ records."""
+        if not isinstance(reset_attempt, bool):
+            raise ValidationError("reset_attempt 必须是布尔值")
+
+        async def _replay_one(message_id: str) -> None:
+            await self.replay_dead_letter(
+                queue,
+                message_id,
+                reset_attempt=reset_attempt,
+                target_queue=target_queue,
+                reuse_dedup=reuse_dedup,
+                dedup_mode=dedup_mode,
+                dedup_scope=dedup_scope,
+                dedup_key=dedup_key,
+                dedup_ttl=dedup_ttl,
             )
-            return cursor.rowcount > 0
+
+        return await self._replay_batch(
+            queue,
+            table="dead_letters",
+            time_col="failed_at",
+            expected_status=MessageStatus.DEAD_LETTERED,
+            replay_one=_replay_one,
+            error_type=error_type,
+            workflow_id=workflow_id,
+            since=since,
+            until=until,
+            limit=limit,
+            dry_run=dry_run,
+            target_queue=target_queue,
+            reuse_dedup=reuse_dedup,
+            dedup_mode=dedup_mode,
+            dedup_scope=dedup_scope,
+            dedup_key=dedup_key,
+            dedup_ttl=dedup_ttl,
+        )
+
+    async def replay_expired_messages(
+        self,
+        queue: str,
+        *,
+        error_type: str | None = None,
+        workflow_id: str | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        limit: int = 100,
+        dry_run: bool = True,
+        expires_at: datetime | None = None,
+        target_queue: str | None = None,
+        reuse_dedup: bool | None = None,
+        dedup_mode: str | None = None,
+        dedup_scope: str | None = None,
+        dedup_key: str | None = None,
+        dedup_ttl: timedelta | None = None,
+    ) -> AdminBatchResult:
+        """Preview or replay bounded matching EQ records."""
+        if expires_at is not None and (
+            not isinstance(expires_at, datetime) or expires_at.tzinfo is None
+        ):
+            raise ValidationError("expires_at 必须带时区")
+
+        async def _replay_one(message_id: str) -> None:
+            await self.replay_expired(
+                queue,
+                message_id,
+                expires_at=expires_at,
+                reuse_dedup=reuse_dedup,
+                dedup_mode=dedup_mode,
+                target_queue=target_queue,
+                dedup_scope=dedup_scope,
+                dedup_key=dedup_key,
+                dedup_ttl=dedup_ttl,
+            )
+
+        return await self._replay_batch(
+            queue,
+            table="expired_messages",
+            time_col="expired_at",
+            expected_status=MessageStatus.EXPIRED,
+            replay_one=_replay_one,
+            error_type=error_type,
+            workflow_id=workflow_id,
+            since=since,
+            until=until,
+            limit=limit,
+            dry_run=dry_run,
+            target_queue=target_queue,
+            reuse_dedup=reuse_dedup,
+            dedup_mode=dedup_mode,
+            dedup_scope=dedup_scope,
+            dedup_key=dedup_key,
+            dedup_ttl=dedup_ttl,
+        )
+
+    async def _replay_batch(
+        self,
+        queue: str,
+        *,
+        table: str,
+        time_col: str,
+        expected_status: MessageStatus,
+        replay_one: Any,
+        error_type: str | None,
+        workflow_id: str | None,
+        since: datetime | None,
+        until: datetime | None,
+        limit: int,
+        dry_run: bool,
+        target_queue: str | None,
+        reuse_dedup: bool | None,
+        dedup_mode: str | None,
+        dedup_scope: str | None,
+        dedup_key: str | None,
+        dedup_ttl: timedelta | None,
+    ) -> AdminBatchResult:
+        self._broker._validate_queue(queue)
+        if target_queue is not None:
+            self._broker._validate_queue(target_queue)
+        limit = validate_batch_filters(
+            error_type=error_type,
+            workflow_id=workflow_id,
+            since=since,
+            until=until,
+            limit=limit,
+            dry_run=dry_run,
+        )
+        validate_replay_dedup_options(
+            dedup_mode=dedup_mode,
+            reuse_dedup=reuse_dedup,
+            dedup_scope=dedup_scope,
+            dedup_key=dedup_key,
+            dedup_ttl=dedup_ttl,
+            default_dedup_ttl=self._broker._default_dedup_ttl,
+        )
+        await self._broker.start()
+        async with self._broker._lock:
+            assert self._broker._connection is not None
+            cursor = await self._broker._connection.cursor()
+            matched = await self._select_batch_ids(
+                cursor,
+                queue,
+                table=table,
+                time_col=time_col,
+                expected_status=expected_status,
+                error_type=error_type,
+                workflow_id=workflow_id,
+                since=since,
+                until=until,
+                limit=limit,
+            )
+        if dry_run:
+            return AdminBatchResult(
+                queue=queue,
+                dry_run=True,
+                matched=len(matched),
+                processed=0,
+                skipped=0,
+                errors=(),
+                message_ids=tuple(matched),
+            )
+        processed = 0
+        skipped = 0
+        errors: list[str] = []
+        for message_id in matched:
+            try:
+                await replay_one(message_id)
+            except (ValidationError, SerializerUnavailableError) as exc:
+                skipped += 1
+                errors.append(f"{message_id}: {type(exc).__name__}: {exc}")
+            else:
+                processed += 1
+        return AdminBatchResult(
+            queue=queue,
+            dry_run=False,
+            matched=len(matched),
+            processed=processed,
+            skipped=skipped,
+            errors=tuple(errors),
+            message_ids=tuple(matched),
+        )
 
     async def delete_queue(self, queue: str) -> int:
         """Permanently remove a queue and every message-related record it owns."""

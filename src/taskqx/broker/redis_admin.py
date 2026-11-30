@@ -7,11 +7,20 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
-from ..admin import resolve_replay_dedup_mode
-from ..errors import UnsupportedCapabilityError, ValidationError
+from ..admin import (
+    resolve_replay_dedup_mode,
+    validate_batch_filters,
+    validate_replay_dedup_options,
+)
+from ..errors import (
+    SerializerUnavailableError,
+    UnsupportedCapabilityError,
+    ValidationError,
+)
 from ..pagination import decode_cursor, encode_cursor, validate_page_limit
 from ..payloads import PAYLOAD_UNSET
 from ..types import (
+    AdminBatchResult,
     DeadLetter,
     ExpiredMessage,
     MessageStatus,
@@ -21,7 +30,11 @@ from ..types import (
 )
 from ._time import datetime_from_timestamp as _datetime
 from ._time import timestamp as _timestamp
-from .redis_calls import replay_dead_letter_call, replay_expired_call
+from .redis_calls import (
+    delete_audit_batch_call,
+    replay_dead_letter_call,
+    replay_expired_call,
+)
 
 if TYPE_CHECKING:
     from .redis import RedisBroker
@@ -153,17 +166,462 @@ class RedisAdmin:
         return records, next_cursor, int(total)
 
     async def delete_dead_letter(self, queue: str, message_id: str) -> bool:
-        return bool(
-            await self._broker._redis.lrem(
-                self._broker._queue_key(queue, "dlq"), 0, message_id
-            )
+        """Atomically delete one DLQ entry, its message hash, and derived indexes."""
+        results = await self._delete_audit_ids(
+            queue, (message_id,), status=MessageStatus.DEAD_LETTERED
         )
+        return results[0] > 0
 
     async def delete_expired(self, queue: str, message_id: str) -> bool:
-        return bool(
-            await self._broker._redis.lrem(
-                self._broker._queue_key(queue, "eq"), 0, message_id
+        """Atomically delete one EQ entry, its message hash, and derived indexes."""
+        results = await self._delete_audit_ids(
+            queue, (message_id,), status=MessageStatus.EXPIRED
+        )
+        return results[0] > 0
+
+    async def _delete_audit_ids(
+        self,
+        queue: str,
+        message_ids: tuple[str, ...] | list[str],
+        *,
+        status: MessageStatus,
+    ) -> list[int]:
+        self._broker._ensure_open()
+        self._broker._validate_queue(queue)
+        if not message_ids:
+            return []
+        for message_id in message_ids:
+            if not isinstance(message_id, str):
+                raise ValidationError("message_id 必须是字符串")
+        if any(not message_id for message_id in message_ids):
+            if len(message_ids) == 1:
+                return [0]
+            raise ValidationError("message_id 不能为空")
+        results = [
+            int(code)
+            for code in await delete_audit_batch_call(
+                self._broker,
+                queue=queue,
+                status=status,
+                message_ids=message_ids,
+            ).execute(self._broker._redis)
+        ]
+        if self._broker._cluster_mode:
+            index_key = self._broker._message_index_key()
+            to_remove = [
+                mid
+                for mid, code in zip(message_ids, results, strict=True)
+                if code == 2
+            ]
+            for mid, code in zip(message_ids, results, strict=True):
+                if code == 3:
+                    owner = await self._broker._redis.hget(index_key, mid)
+                    if owner is not None and _as_text(owner) == queue:
+                        to_remove.append(mid)
+            if to_remove:
+                await self._broker._redis.hdel(index_key, *to_remove)
+        return results
+
+    async def purge_dead_letters(
+        self,
+        queue: str,
+        *,
+        error_type: str | None = None,
+        workflow_id: str | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        limit: int = 100,
+        dry_run: bool = True,
+    ) -> AdminBatchResult:
+        """Preview or permanently purge bounded matching DLQ entries."""
+        return await self._purge_audit(
+            queue,
+            audit_kind="dlq",
+            expected_status=MessageStatus.DEAD_LETTERED,
+            time_field="failed_at",
+            error_type=error_type,
+            workflow_id=workflow_id,
+            since=since,
+            until=until,
+            limit=limit,
+            dry_run=dry_run,
+        )
+
+    async def purge_expired(
+        self,
+        queue: str,
+        *,
+        error_type: str | None = None,
+        workflow_id: str | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        limit: int = 100,
+        dry_run: bool = True,
+    ) -> AdminBatchResult:
+        """Preview or permanently purge bounded matching EQ entries."""
+        return await self._purge_audit(
+            queue,
+            audit_kind="eq",
+            expected_status=MessageStatus.EXPIRED,
+            time_field="expired_at",
+            error_type=error_type,
+            workflow_id=workflow_id,
+            since=since,
+            until=until,
+            limit=limit,
+            dry_run=dry_run,
+        )
+
+    async def _read_filter_fields(
+        self, queue: str, message_id: str, fields: tuple[str, ...]
+    ) -> dict[str, str | None]:
+        key = self._broker._message_key(queue, message_id)
+        hmget = getattr(self._broker._redis, "hmget", None)
+        if callable(hmget):
+            values = await hmget(key, fields)
+            return {
+                name: (_as_text(val) if val is not None else None)
+                for name, val in zip(fields, values, strict=True)
+            }
+        raw = await self._broker._redis.hgetall(key)
+        return {
+            name: (
+                _as_text(raw[name])
+                if name in raw and raw[name] is not None
+                else None
             )
+            for name in fields
+        }
+
+    async def _select_audit_ids(
+        self,
+        queue: str,
+        *,
+        audit_kind: str,
+        expected_status: MessageStatus,
+        time_field: str,
+        error_type: str | None,
+        workflow_id: str | None,
+        since: datetime | None,
+        until: datetime | None,
+        limit: int,
+    ) -> list[str]:
+        if error_type is not None and expected_status is not MessageStatus.DEAD_LETTERED:
+            return []
+        since_ts = _timestamp(since) if since is not None else None
+        until_ts = _timestamp(until) if until is not None else None
+        audit_key = self._broker._queue_key(queue, audit_kind)
+        chunk_size = 100
+        offset = 0
+        matched: list[str] = []
+        seen: set[str] = set()
+        query_fields = ("status", "error_type", "workflow_id", time_field)
+        while len(matched) < limit:
+            raw_ids = await self._broker._redis.lrange(
+                audit_key, offset, offset + chunk_size - 1
+            )
+            if not raw_ids:
+                break
+            offset += len(raw_ids)
+            for raw_id in raw_ids:
+                message_id = _as_text(raw_id)
+                if message_id in seen:
+                    continue
+                seen.add(message_id)
+                meta = await self._read_filter_fields(queue, message_id, query_fields)
+                if meta.get("status") != expected_status.value:
+                    continue
+                if error_type is not None and (meta.get("error_type") or None) != error_type:
+                    continue
+                if workflow_id is not None and (meta.get("workflow_id") or None) != workflow_id:
+                    continue
+                if since_ts is not None or until_ts is not None:
+                    raw_time = meta.get(time_field)
+                    ts = float(raw_time) if raw_time not in (None, "") else 0.0
+                    if since_ts is not None and ts < since_ts:
+                        continue
+                    if until_ts is not None and ts > until_ts:
+                        continue
+                matched.append(message_id)
+                if len(matched) >= limit:
+                    break
+            if len(raw_ids) < chunk_size:
+                break
+        return matched
+
+    async def _purge_audit(
+        self,
+        queue: str,
+        *,
+        audit_kind: str,
+        expected_status: MessageStatus,
+        time_field: str,
+        error_type: str | None,
+        workflow_id: str | None,
+        since: datetime | None,
+        until: datetime | None,
+        limit: int,
+        dry_run: bool,
+    ) -> AdminBatchResult:
+        self._broker._ensure_open()
+        self._broker._validate_queue(queue)
+        limit = validate_batch_filters(
+            error_type=error_type,
+            workflow_id=workflow_id,
+            since=since,
+            until=until,
+            limit=limit,
+            dry_run=dry_run,
+        )
+        matched = await self._select_audit_ids(
+            queue,
+            audit_kind=audit_kind,
+            expected_status=expected_status,
+            time_field=time_field,
+            error_type=error_type,
+            workflow_id=workflow_id,
+            since=since,
+            until=until,
+            limit=limit,
+        )
+        if dry_run:
+            return AdminBatchResult(
+                queue=queue,
+                dry_run=True,
+                matched=len(matched),
+                processed=0,
+                skipped=0,
+                errors=(),
+                message_ids=tuple(matched),
+            )
+        processed = 0
+        skipped = 0
+        errors: list[str] = []
+        chunk_size = 100
+        for start in range(0, len(matched), chunk_size):
+            batch = matched[start : start + chunk_size]
+            codes = await self._delete_audit_ids(queue, batch, status=expected_status)
+            for mid, code in zip(batch, codes, strict=True):
+                if code > 0:
+                    processed += 1
+                else:
+                    skipped += 1
+                    errors.append(f"{mid}: ValidationError: 未找到指定审计记录")
+        return AdminBatchResult(
+            queue=queue,
+            dry_run=False,
+            matched=len(matched),
+            processed=processed,
+            skipped=skipped,
+            errors=tuple(errors),
+            message_ids=tuple(matched),
+        )
+
+    async def replay_dead_letters(
+        self,
+        queue: str,
+        *,
+        error_type: str | None = None,
+        workflow_id: str | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        limit: int = 100,
+        dry_run: bool = True,
+        reset_attempt: bool = True,
+        target_queue: str | None = None,
+        reuse_dedup: bool | None = None,
+        dedup_mode: str | None = None,
+        dedup_scope: str | None = None,
+        dedup_key: str | None = None,
+        dedup_ttl: timedelta | None = None,
+    ) -> AdminBatchResult:
+        """Preview or replay bounded matching DLQ entries."""
+        if not isinstance(reset_attempt, bool):
+            raise ValidationError("reset_attempt 必须是布尔值")
+
+        async def _replay_one(message_id: str) -> None:
+            await self.replay_dead_letter(
+                queue,
+                message_id,
+                reset_attempt=reset_attempt,
+                target_queue=target_queue,
+                reuse_dedup=reuse_dedup,
+                dedup_mode=dedup_mode,
+                dedup_scope=dedup_scope,
+                dedup_key=dedup_key,
+                dedup_ttl=dedup_ttl,
+            )
+
+        return await self._replay_batch(
+            queue,
+            audit_kind="dlq",
+            expected_status=MessageStatus.DEAD_LETTERED,
+            time_field="failed_at",
+            replay_one=_replay_one,
+            error_type=error_type,
+            workflow_id=workflow_id,
+            since=since,
+            until=until,
+            limit=limit,
+            dry_run=dry_run,
+            target_queue=target_queue,
+            reuse_dedup=reuse_dedup,
+            dedup_mode=dedup_mode,
+            dedup_scope=dedup_scope,
+            dedup_key=dedup_key,
+            dedup_ttl=dedup_ttl,
+        )
+
+    async def replay_expired_messages(
+        self,
+        queue: str,
+        *,
+        error_type: str | None = None,
+        workflow_id: str | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        limit: int = 100,
+        dry_run: bool = True,
+        expires_at: datetime | None = None,
+        target_queue: str | None = None,
+        reuse_dedup: bool | None = None,
+        dedup_mode: str | None = None,
+        dedup_scope: str | None = None,
+        dedup_key: str | None = None,
+        dedup_ttl: timedelta | None = None,
+    ) -> AdminBatchResult:
+        """Preview or replay bounded matching EQ entries."""
+        if expires_at is not None and (
+            not isinstance(expires_at, datetime) or expires_at.tzinfo is None
+        ):
+            raise ValidationError("expires_at 必须带时区")
+
+        async def _replay_one(message_id: str) -> None:
+            await self.replay_expired(
+                queue,
+                message_id,
+                expires_at=expires_at,
+                reuse_dedup=reuse_dedup,
+                dedup_mode=dedup_mode,
+                target_queue=target_queue,
+                dedup_scope=dedup_scope,
+                dedup_key=dedup_key,
+                dedup_ttl=dedup_ttl,
+            )
+
+        return await self._replay_batch(
+            queue,
+            audit_kind="eq",
+            expected_status=MessageStatus.EXPIRED,
+            time_field="expired_at",
+            replay_one=_replay_one,
+            error_type=error_type,
+            workflow_id=workflow_id,
+            since=since,
+            until=until,
+            limit=limit,
+            dry_run=dry_run,
+            target_queue=target_queue,
+            reuse_dedup=reuse_dedup,
+            dedup_mode=dedup_mode,
+            dedup_scope=dedup_scope,
+            dedup_key=dedup_key,
+            dedup_ttl=dedup_ttl,
+        )
+
+    async def _replay_batch(
+        self,
+        queue: str,
+        *,
+        audit_kind: str,
+        expected_status: MessageStatus,
+        time_field: str,
+        replay_one: Any,
+        error_type: str | None,
+        workflow_id: str | None,
+        since: datetime | None,
+        until: datetime | None,
+        limit: int,
+        dry_run: bool,
+        target_queue: str | None,
+        reuse_dedup: bool | None,
+        dedup_mode: str | None,
+        dedup_scope: str | None,
+        dedup_key: str | None,
+        dedup_ttl: timedelta | None,
+    ) -> AdminBatchResult:
+        self._broker._ensure_open()
+        self._broker._validate_queue(queue)
+        if target_queue is not None:
+            self._broker._validate_queue(target_queue)
+        if (
+            self._broker._cluster_mode
+            and target_queue is not None
+            and target_queue != queue
+        ):
+            raise UnsupportedCapabilityError(
+                "Cluster 模式下批量 replay 不支持跨队列目标 target_queue"
+            )
+        limit = validate_batch_filters(
+            error_type=error_type,
+            workflow_id=workflow_id,
+            since=since,
+            until=until,
+            limit=limit,
+            dry_run=dry_run,
+        )
+        validate_replay_dedup_options(
+            dedup_mode=dedup_mode,
+            reuse_dedup=reuse_dedup,
+            dedup_scope=dedup_scope,
+            dedup_key=dedup_key,
+            dedup_ttl=dedup_ttl,
+            default_dedup_ttl=self._broker._default_dedup_ttl,
+        )
+        matched = await self._select_audit_ids(
+            queue,
+            audit_kind=audit_kind,
+            expected_status=expected_status,
+            time_field=time_field,
+            error_type=error_type,
+            workflow_id=workflow_id,
+            since=since,
+            until=until,
+            limit=limit,
+        )
+        if dry_run:
+            return AdminBatchResult(
+                queue=queue,
+                dry_run=True,
+                matched=len(matched),
+                processed=0,
+                skipped=0,
+                errors=(),
+                message_ids=tuple(matched),
+            )
+        processed = 0
+        skipped = 0
+        errors: list[str] = []
+        for message_id in matched:
+            try:
+                await replay_one(message_id)
+            except (
+                ValidationError,
+                SerializerUnavailableError,
+                UnsupportedCapabilityError,
+            ) as exc:
+                skipped += 1
+                errors.append(f"{message_id}: {type(exc).__name__}: {exc}")
+            else:
+                processed += 1
+        return AdminBatchResult(
+            queue=queue,
+            dry_run=False,
+            matched=len(matched),
+            processed=processed,
+            skipped=skipped,
+            errors=tuple(errors),
+            message_ids=tuple(matched),
         )
 
     async def delete_queue(self, queue: str) -> int:

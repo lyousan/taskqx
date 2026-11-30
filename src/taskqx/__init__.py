@@ -51,6 +51,7 @@ from .retry import ExponentialBackoff, FixedBackoff, ImmediateBackoff, RetryPoli
 from .scheduler import BackendScheduler
 from .serialization import JsonSerializer, Serializer, SerializerRegistry
 from .types import (
+    AdminBatchResult,
     BatchSubmitItemResult,
     CancelResult,
     ConsumerOptions,
@@ -80,6 +81,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 }
 
 __all__ = [
+    "AdminBatchResult",
     "AroundHandleInterceptor",
     "AutoCleanupConfig",
     "BackendCapabilities",
