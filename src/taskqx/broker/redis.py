@@ -75,7 +75,7 @@ from ..types import (
     TaskMessage,
     utc_now,
 )
-from ..worker import Handler, TaskWorker
+from ..worker import Handler, QueueSchedulingPolicy, QueueTarget, TaskWorker
 from ._time import datetime_from_timestamp as _datetime
 from ._time import new_id as _new_id
 from ._time import timestamp as _timestamp
@@ -289,7 +289,7 @@ class RedisBroker:
         self._sentinel: Any | None = None
         self._ensured_groups: set[tuple[str, str]] = set()
         self._queue_readers: set[_RedisQueueReader] = set()
-        self._active_worker_coordinator: _RedisQueueReader | None = None
+        self._active_worker_coordinators: dict[str, _RedisQueueReader] = {}
         self._observability = RedisObservability(self)
         self._state_machine = RedisStateMachine(self)
         self._maintenance = RedisMaintenance(self)
@@ -1069,21 +1069,56 @@ class RedisBroker:
     def _unregister_queue_reader(self, reader: _RedisQueueReader) -> None:
         self._queue_readers.discard(reader)
 
+    @overload
     @contextmanager
     def _worker_reader_scope(
-        self, queue: str, options: ConsumerOptions
-    ) -> Iterator[_RedisQueueReader]:
+        self, queue_options: str, options: ConsumerOptions
+    ) -> Iterator[_RedisQueueReader]: ...
+
+    @overload
+    @contextmanager
+    def _worker_reader_scope(
+        self, queue_options: Mapping[str, ConsumerOptions], options: None = None
+    ) -> Iterator[dict[str, _RedisQueueReader]]: ...
+
+    @contextmanager
+    def _worker_reader_scope(
+        self,
+        queue_options: str | Mapping[str, ConsumerOptions],
+        options: ConsumerOptions | None = None,
+    ) -> Iterator[_RedisQueueReader | dict[str, _RedisQueueReader]]:
         self._ensure_open()
-        self._validate_queue(queue)
-        coordinator = _RedisQueueReader(
-            self, queue, poll_interval=options.poll_interval
+        resolved: dict[str, ConsumerOptions] = (
+            {queue_options: options or ConsumerOptions()}
+            if isinstance(queue_options, str)
+            else dict(queue_options)
         )
-        previous = self._active_worker_coordinator
-        self._active_worker_coordinator = coordinator
+        for queue in resolved:
+            self._validate_queue(queue)
+        coordinators = {
+            queue: _RedisQueueReader(self, queue, poll_interval=opts.poll_interval)
+            for queue, opts in resolved.items()
+        }
+        previous_map = {
+            queue: self._active_worker_coordinators.get(queue)
+            for queue in coordinators
+        }
+        self._active_worker_coordinators.update(coordinators)
         try:
-            yield coordinator
+            yield (
+                coordinators[queue_options]
+                if isinstance(queue_options, str)
+                else coordinators
+            )
         finally:
-            self._active_worker_coordinator = previous
+            for queue, prev in previous_map.items():
+                if prev is None:
+                    self._active_worker_coordinators.pop(queue, None)
+                else:
+                    self._active_worker_coordinators[queue] = prev
+            for coordinator in coordinators.values():
+                if not coordinator._consumers:
+                    self._unregister_queue_reader(coordinator)
 
     def consumer(
         self,
@@ -1104,12 +1139,7 @@ class RedisBroker:
             or chosen.concurrency < 1
         ):
             raise ValidationError("消费者参数必须有效")
-        coordinator = (
-            self._active_worker_coordinator
-            if self._active_worker_coordinator is not None
-            and self._active_worker_coordinator.queue == queue
-            else None
-        )
+        coordinator = self._active_worker_coordinators.get(queue)
         consumer = RedisConsumer(
             self,
             queue,
@@ -1170,7 +1200,7 @@ class RedisBroker:
 
     def worker(
         self,
-        queue: str,
+        queue: QueueTarget,
         handler: Handler,
         *,
         concurrency: int | None = None,
@@ -1181,34 +1211,36 @@ class RedisBroker:
         payload_type: type[Any] | None = None,
         handler_timeout: float | timedelta | None = None,
         around_handle: Iterable[AroundHandleInterceptor] | None = None,
+        scheduling_policy: QueueSchedulingPolicy | str | None = None,
     ) -> TaskWorker:
         """创建一个真正受 ``concurrency`` 限制的 Worker。"""
-        selected = options or ConsumerOptions(
-            lease_seconds=self._queue_config(queue).lease.total_seconds()
+        effective_concurrency = (
+            concurrency
+            if concurrency is not None
+            else (
+                options.concurrency
+                if options is not None
+                else ConsumerOptions().concurrency
+            )
         )
-        if retry_policy is None and queue in self._queues:
-            retry_policy = self._queue_config(queue).retry_policy
-        if handler_timeout is None and queue in self._queues:
-            handler_timeout = self._queue_config(queue).handler_timeout
         return TaskWorker(
             self,
             queue,
             handler,
-            concurrency=concurrency
-            if concurrency is not None
-            else selected.concurrency,
+            concurrency=effective_concurrency,
             consumer_id=consumer_id,
-            options=selected,
+            options=options,
             retry_policy=retry_policy,
             heartbeat_seconds=heartbeat_seconds,
             payload_type=payload_type,
             handler_timeout=handler_timeout,
             around_handle=around_handle,
+            scheduling_policy=scheduling_policy,
         )
 
     async def run(
         self,
-        queue: str,
+        queue: QueueTarget,
         handler: Handler,
         *,
         concurrency: int | None = None,
@@ -1221,6 +1253,7 @@ class RedisBroker:
         shutdown_timeout: float | timedelta | None = None,
         handle_signals: bool = False,
         around_handle: Iterable[AroundHandleInterceptor] | None = None,
+        scheduling_policy: QueueSchedulingPolicy | str | None = None,
     ) -> None:
         await self.worker(
             queue,
@@ -1233,6 +1266,7 @@ class RedisBroker:
             payload_type=payload_type,
             handler_timeout=handler_timeout,
             around_handle=around_handle,
+            scheduling_policy=scheduling_policy,
         ).run(shutdown_timeout=shutdown_timeout, handle_signals=handle_signals)
 
     async def _claim(

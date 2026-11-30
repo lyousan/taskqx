@@ -69,7 +69,7 @@ from .types import (
     SubmitResult,
     TaskMessage,
 )
-from .worker import TaskWorker
+from .worker import QueueSchedulingPolicy, QueueSpec, QueueTarget, TaskWorker
 
 if TYPE_CHECKING:
     from .integrations.otel import OpenTelemetryMetricsSink, OpenTelemetryMiddleware
@@ -124,7 +124,10 @@ __all__ = [
     "PrometheusMetricsSink",
     "QueueConfig",
     "QueueFullError",
+    "QueueSchedulingPolicy",
+    "QueueSpec",
     "QueueStats",
+    "QueueTarget",
     "RedisBroker",
     "RedisStringDedupSubmissionStore",
     "RedisSubmissionStore",
