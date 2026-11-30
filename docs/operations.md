@@ -154,7 +154,7 @@ taskqx --redis-url redis://127.0.0.1:6379/2 --namespace production redis migrate
 完整的开发与 release 验证需同时安装开发工具和 Redis backend：
 
 ```bash
-uv sync --extra dev --extra redis --extra pydantic --extra tui --locked
+uv sync --extra dev --extra redis --extra pydantic --extra tui --extra prometheus --extra otel --locked
 uv run ruff check src tests
 uv run mypy src tests
 uv run pytest --cov=taskqx -q
