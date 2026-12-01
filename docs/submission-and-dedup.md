@@ -168,6 +168,8 @@ SET taskqx:dedup:{scope-hash}:key-hash <message-id> NX PX <ttl-ms>
 
 如果 `dedup_ttl` 短于消息剩余有效期，原消息尚未过期时可能接受新的同 key 消息；如果更长，消息进入 EQ / DLQ 后仍可能继续抑制新提交。v0.1 不自动释放 dedup key。
 
+对于 Redis backend，通过 `RedisBroker` 写入或重放产生的活跃去重键会同步登记到队列级有界索引 `<namespace>:queue:<queue>:dedup-index`（并在 `cleanup()` 时清理已到期索引项）。调用 `broker.admin.delete_queue(queue)` 时，仅从该队列索引核验并清理属于被删队列的消息去重键，绝不扫描整个 namespace 的 `dedup:*`；未登记的外部或历史去重键依赖其自身的 Redis `PX` TTL 自然过期。
+
 ## Bloom Dedup
 
 Bloom Filter 只能回答：

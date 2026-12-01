@@ -96,12 +96,14 @@ class SQLiteConsumer(AbstractAsyncContextManager["SQLiteConsumer"]):
             options,
         )
         self._closed = False
+        self._closed_event = asyncio.Event()
 
     async def start(self) -> None:
         self._broker._ensure_open()
 
     async def close(self) -> None:
         self._closed = True
+        self._closed_event.set()
 
     async def __aenter__(self) -> Self:
         await self.start()
@@ -113,12 +115,28 @@ class SQLiteConsumer(AbstractAsyncContextManager["SQLiteConsumer"]):
     def __aiter__(self) -> AsyncIterator[SQLiteDelivery]:
         return self
 
+    async def _claim_once(self) -> SQLiteDelivery | None:
+        if self._closed:
+            raise StopAsyncIteration
+        return await self._broker._claim(
+            self.queue, self.consumer_id, self.options.lease_seconds
+        )
+
     async def __anext__(self) -> SQLiteDelivery:
         while not self._closed:
-            delivery = await self._broker._claim(
-                self.queue, self.consumer_id, self.options.lease_seconds
-            )
+            delivery = await self._claim_once()
             if delivery is not None:
                 return delivery
-            await asyncio.sleep(self.options.poll_interval)
+            if self._closed:
+                break
+            if self.options.poll_interval > 0:
+                try:
+                    await asyncio.wait_for(
+                        self._closed_event.wait(), timeout=self.options.poll_interval
+                    )
+                    break
+                except asyncio.TimeoutError:
+                    pass
+            else:
+                await asyncio.sleep(0)
         raise StopAsyncIteration

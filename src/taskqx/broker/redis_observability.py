@@ -6,7 +6,7 @@ import logging
 from typing import TYPE_CHECKING
 
 from ..observability import event as emit_event
-from ..observability import metric
+from ..observability import metric, queue_wait_seconds
 from ..types import FinishOutcome, MessageStatus
 
 if TYPE_CHECKING:
@@ -26,6 +26,12 @@ class RedisObservability:
         broker = self._broker
         await broker.middleware.emit("after_claim", delivery)
         await metric(broker.metrics, "claimed_total", queue=delivery.message.queue)
+        await metric(
+            broker.metrics,
+            "queue_wait_duration",
+            queue_wait_seconds(delivery.claimed_at, delivery.message),
+            queue=delivery.message.queue,
+        )
         await emit_event(
             broker.middleware,
             "claimed",
@@ -82,8 +88,77 @@ class RedisObservability:
     ) -> None:
         """Best-effort sink isolation after a successful maintenance script."""
 
+        await self._emit_from_hash(
+            queue,
+            message_id,
+            name,
+            status,
+            reason=reason,
+            error_type=error_type,
+            metric_name=metric_name,
+            include_delivery=True,
+        )
+
+    async def cancelled(
+        self, queue: str, message_id: str, *, reason: str | None = None
+    ) -> None:
+        """Emit cancelled metric and event after the Lua transition commits."""
+
+        await metric(self._broker.metrics, "cancelled_total", queue=queue)
+        await self._emit_from_hash(
+            queue,
+            message_id,
+            "cancelled",
+            MessageStatus.CANCELLED.value,
+            reason=reason,
+            include_delivery=False,
+        )
+
+    async def rate_limited(
+        self,
+        queue: str,
+        message_id: str,
+        *,
+        consumer_id: str | None = None,
+        reason: str | None = None,
+    ) -> None:
+        """Emit rate_limited metric and event after the Lua deferral commits."""
+
+        await metric(self._broker.metrics, "rate_limited_total", queue=queue)
+        await self._emit_from_hash(
+            queue,
+            message_id,
+            "rate_limited",
+            MessageStatus.DELAYED.value,
+            reason=reason,
+            include_delivery=False,
+            consumer_id=consumer_id,
+        )
+
+    async def _emit_from_hash(
+        self,
+        queue: str,
+        message_id: str,
+        name: str,
+        status: str,
+        *,
+        reason: str | None = None,
+        error_type: str | None = None,
+        metric_name: str | None = None,
+        include_delivery: bool = True,
+        consumer_id: str | None = None,
+    ) -> None:
         broker = self._broker
+        has_event_subscribers = bool(
+            broker.event_sink is not None or broker.middleware.has_hooks("event")
+        )
+        if not has_event_subscribers and broker.metrics is None:
+            return
         try:
+            if not has_event_subscribers:
+                if metric_name is not None:
+                    await metric(broker.metrics, metric_name, queue=queue)
+                return
             fields = await broker._redis.hgetall(broker._message_key(queue, message_id))
             if not fields:
                 return
@@ -99,12 +174,16 @@ class RedisObservability:
                 name,
                 message,
                 status=status,
-                delivery_id=fields.get("last_delivery_id")
-                or fields.get("delivery_id")
-                or None,
-                consumer_id=fields.get("last_consumer_id")
-                or fields.get("consumer_id")
-                or None,
+                delivery_id=(
+                    fields.get("last_delivery_id") or fields.get("delivery_id") or None
+                )
+                if include_delivery
+                else None,
+                consumer_id=(
+                    fields.get("last_consumer_id") or fields.get("consumer_id") or None
+                )
+                if include_delivery
+                else consumer_id,
                 attempt=int(fields.get("attempt", 0)),
                 reason=reason,
                 error_type=error_type,
@@ -115,6 +194,6 @@ class RedisObservability:
             )
         except Exception:
             logger.exception(
-                "taskqx failed to publish committed maintenance event",
+                "taskqx failed to publish committed lifecycle event",
                 extra={"event": name},
             )

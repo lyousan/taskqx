@@ -21,6 +21,7 @@ taskqx/
 │   ├── redis_calls.py        # RedisScriptCall 与所有 KEYS/ARGV builder
 │   ├── redis_components.py   # Redis Delivery / Consumer 适配器
 │   ├── redis_maintenance.py  # Redis delayed/expiry/reclaim 维护编排
+│   ├── redis_migration.py    # Redis keyspace v1/v2 -> v2/v3 可重入迁移
 │   ├── redis_observability.py# Redis 提交后 lifecycle event/metric 隔离
 │   ├── redis_scripts.py      # 所有具名 Redis Lua 与 key/argv contract
 │   └── redis_state_machine.py# Redis claim/finish/extend 与 PEL recovery

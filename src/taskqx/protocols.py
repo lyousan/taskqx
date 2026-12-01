@@ -12,6 +12,7 @@ from .health import HealthReport
 from .submission.base import PreparedSubmission
 from .types import (
     BatchSubmitItemResult,
+    CancelResult,
     ConsumerOptions,
     FinishOutcome,
     MessageState,
@@ -25,8 +26,9 @@ from .types import (
 )
 
 if TYPE_CHECKING:
+    from .middleware import AroundHandleInterceptor
     from .retry import RetryPolicy
-    from .worker import Handler, TaskWorker
+    from .worker import Handler, QueueSchedulingPolicy, QueueTarget, TaskWorker
 
 
 class TaskDelivery(Protocol):
@@ -85,6 +87,8 @@ class TaskBroker(Protocol):
         workflow_id: str | None = None,
         parent_id: str | None = None,
         payload_type: type[Any] | None = None,
+        priority: int = 0,
+        rate_limit_key: str | None = None,
     ) -> SubmitResult: ...
     @overload
     async def submit_many(
@@ -101,7 +105,11 @@ class TaskBroker(Protocol):
         self, message: TaskMessage, **overrides: Any
     ) -> SubmitResult: ...
     def scheduler(
-        self, *, queues: Iterable[str] | None = None, interval: timedelta = ...
+        self,
+        *,
+        queues: Iterable[str] | None = None,
+        interval: timedelta = ...,
+        instance_id: str | None = None,
     ) -> Any: ...
     def consumer(
         self,
@@ -112,7 +120,7 @@ class TaskBroker(Protocol):
     ) -> TaskConsumer: ...
     def worker(
         self,
-        queue: str,
+        queue: QueueTarget,
         handler: Handler,
         *,
         concurrency: int | None = None,
@@ -121,10 +129,13 @@ class TaskBroker(Protocol):
         retry_policy: RetryPolicy | None = None,
         heartbeat_seconds: float | None = None,
         payload_type: type[Any] | None = None,
+        handler_timeout: float | timedelta | None = None,
+        around_handle: Iterable[AroundHandleInterceptor] | None = None,
+        scheduling_policy: QueueSchedulingPolicy | str | None = None,
     ) -> TaskWorker: ...
     async def run(
         self,
-        queue: str,
+        queue: QueueTarget,
         handler: Handler,
         *,
         concurrency: int | None = None,
@@ -133,6 +144,11 @@ class TaskBroker(Protocol):
         retry_policy: RetryPolicy | None = None,
         heartbeat_seconds: float | None = None,
         payload_type: type[Any] | None = None,
+        handler_timeout: float | timedelta | None = None,
+        shutdown_timeout: float | timedelta | None = None,
+        handle_signals: bool = False,
+        around_handle: Iterable[AroundHandleInterceptor] | None = None,
+        scheduling_policy: QueueSchedulingPolicy | str | None = None,
     ) -> None: ...
     async def inspect(self, queue: str) -> QueueStats: ...
     async def inspect_message(self, message_id: str) -> TaskMessage | None: ...
@@ -157,7 +173,12 @@ class TaskBroker(Protocol):
         cursor: str | None = None,
         limit: int = 100,
     ) -> Page[MessageSummary]: ...
-    async def health_check(self) -> HealthReport: ...
+    async def health_check(
+        self,
+        *,
+        scheduler_stale_after: float | timedelta | None = None,
+        scheduler_error_after: float | timedelta | None = None,
+    ) -> HealthReport: ...
     async def check_consistency(self, queue: str) -> ConsistencyReport: ...
     async def repair_consistency(
         self, queue: str, *, dry_run: bool = True
@@ -165,6 +186,12 @@ class TaskBroker(Protocol):
     async def cleanup(
         self, queue: str | None = None, *, limit: int | None = None
     ) -> int: ...
+    async def cancel_message(
+        self, message_id: str, *, reason: str | None = None
+    ) -> CancelResult: ...
+    async def pause_queue(self, queue: str) -> None: ...
+    async def resume_queue(self, queue: str) -> None: ...
+    async def is_queue_paused(self, queue: str) -> bool: ...
 
 
 class SubmissionStore(Protocol):

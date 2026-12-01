@@ -14,15 +14,28 @@ from typing import Any, Literal, TypeVar, overload
 import aiosqlite
 
 from ..capabilities import BackendCapabilities, SubmissionCapabilities
-from ..config import AutoCleanupConfig, QueueConfig
+from ..config import (
+    AutoCleanupConfig,
+    QueueConfig,
+    resolve_inline_maintenance_enabled,
+    resolve_inline_maintenance_interval_seconds,
+    validate_inline_maintenance_options,
+)
 from ..consistency import ConsistencyIssue, ConsistencyReport, RepairReport
 from ..errors import BrokerClosedError, SerializerUnavailableError, ValidationError
-from ..health import HealthCheck, HealthReport
-from ..middleware import Middleware
+from ..health import (
+    DEFAULT_SCHEDULER_STALE_AFTER,
+    HealthCheck,
+    HealthReport,
+    SchedulerHeartbeat,
+    resolve_scheduler_thresholds,
+    scheduler_health_check,
+)
+from ..middleware import AroundHandleInterceptor, Middleware
 from ..naming import validate_persistent_name
-from ..observability import EventSink, MetricsSink, metric
+from ..observability import EventSink, MetricsSink, metric, queue_event
 from ..pagination import decode_cursor, encode_cursor, validate_page_limit
-from ..payloads import PAYLOAD_UNSET, normalize_payload, reconstruct_payload
+from ..payloads import PAYLOAD_UNSET, reconstruct_payload
 from ..retry import RetryPolicy
 from ..scheduler import BackendScheduler
 from ..serialization import JsonSerializer, Serializer, SerializerRegistry
@@ -32,9 +45,14 @@ from ..submission import (
     SubmissionRouter,
     SubmissionService,
 )
+from ..submission.base import (
+    ValidatedSubmissionParameters,
+    validate_submission_request,
+)
 from ..submission.sqlite import SQLiteSubmissionStore as _SQLiteSubmissionStore
 from ..types import (
     BatchSubmitItemResult,
+    CancelResult,
     ConsumerOptions,
     FinishOutcome,
     MessageState,
@@ -47,7 +65,7 @@ from ..types import (
     TaskMessage,
     utc_now,
 )
-from ..worker import Handler, TaskWorker
+from ..worker import Handler, QueueSchedulingPolicy, QueueTarget, TaskWorker
 from ._time import datetime_from_timestamp as _datetime
 from ._time import new_id as _new_id
 from ._time import timestamp as _timestamp
@@ -55,11 +73,18 @@ from .sqlite_admin import SQLiteAdmin as _SQLiteAdmin
 from .sqlite_components import SQLiteConsumer, SQLiteDelivery
 from .sqlite_maintenance import MaintenanceEvent as _MaintenanceEvent
 from .sqlite_maintenance import SQLiteMaintenance
-from .sqlite_migrations import CURRENT_SQLITE_SCHEMA_VERSION, apply_sqlite_migrations
+from .sqlite_migrations import (
+    CURRENT_SQLITE_SCHEMA_VERSION,
+    apply_sqlite_migrations,
+    sqlite_transaction,
+)
 from .sqlite_state_machine import SQLiteStateMachine
 
 BrokerT = TypeVar("BrokerT", bound="SQLiteBroker")
 logger = logging.getLogger(__name__)
+
+_PRIORITY_UNSET: Any = object()
+_RATE_LIMIT_KEY_UNSET: Any = object()
 
 _SQLITE_SCHEMA_VERSION = str(CURRENT_SQLITE_SCHEMA_VERSION)
 _REQUIRED_SQLITE_INDEXES = frozenset(
@@ -83,9 +108,12 @@ class SQLiteBroker:
         high_throughput=False,
         batch_submit=True,
         batch_atomic=True,
+        priority=True,
         paginated_observation=True,
         stable_pagination_cursors=True,
         message_status_filter=True,
+        rate_limit=True,
+        max_concurrency=True,
     )
 
     def __init__(
@@ -109,6 +137,10 @@ class SQLiteBroker:
         event_sink: EventSink | None = None,
         events: EventSink | None = None,
         allow_legacy_names: bool = False,
+        scheduler_stale_after: float | timedelta = DEFAULT_SCHEDULER_STALE_AFTER,
+        scheduler_error_after: float | timedelta | None = None,
+        inline_maintenance: bool = True,
+        inline_maintenance_interval: float | timedelta = timedelta(0),
     ) -> None:
         if (
             isinstance(default_max_attempts, bool)
@@ -123,6 +155,20 @@ class SQLiteBroker:
             raise ValidationError("default_ack_tombstone_ttl 必须为正数 timedelta")
         if auto_cleanup is not None and not isinstance(auto_cleanup, AutoCleanupConfig):
             raise ValidationError("auto_cleanup 必须是 AutoCleanupConfig 或 None")
+        inline_interval_seconds = validate_inline_maintenance_options(
+            inline_maintenance, inline_maintenance_interval
+        )
+        self._default_inline_maintenance = inline_maintenance
+        self._default_inline_maintenance_interval = inline_interval_seconds
+        (
+            self._scheduler_stale_after,
+            self._scheduler_error_after,
+        ) = resolve_scheduler_thresholds(
+            default_stale_after=DEFAULT_SCHEDULER_STALE_AFTER.total_seconds(),
+            default_error_after=None,
+            stale_after=scheduler_stale_after,
+            error_after=scheduler_error_after,
+        )
         self._database = str(database)
         self._connection: aiosqlite.Connection | None = None
         self._lock = asyncio.Lock()
@@ -162,7 +208,9 @@ class SQLiteBroker:
             event_sink=self.event_sink,
             serializer=self._serializer,
         )
-        self._submission_service = SubmissionService(self, self._prepare_submission)
+        self._submission_service = SubmissionService(
+            self, self._prepare_submission, validate=self._validate_submission
+        )
         self._maintenance = SQLiteMaintenance(self)
         self._state_machine = SQLiteStateMachine(self)
         self._closed = False
@@ -182,9 +230,10 @@ class SQLiteBroker:
                 delivery_id TEXT, lease_token TEXT, claimed_at REAL, lease_until REAL,
                 last_action TEXT, last_reason TEXT, acked_at REAL, retention_until REAL,
                 cleanup_at REAL, workflow_id TEXT, parent_id TEXT,
-                payload_pruned INTEGER NOT NULL DEFAULT 0
+                payload_pruned INTEGER NOT NULL DEFAULT 0,
+                priority INTEGER NOT NULL DEFAULT 0,
+                rate_limit_key TEXT
             );
-            CREATE INDEX IF NOT EXISTS idx_messages_claim ON messages(queue, status, created_at);
             CREATE INDEX IF NOT EXISTS idx_messages_lease ON messages(status, lease_until);
             CREATE INDEX IF NOT EXISTS idx_messages_expiry ON messages(status, expires_at);
             CREATE TABLE IF NOT EXISTS dedup_records (
@@ -207,6 +256,25 @@ class SQLiteBroker:
             );
             CREATE TABLE IF NOT EXISTS taskqx_schema (
                 key TEXT PRIMARY KEY, value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS scheduler_heartbeats (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                instance_id TEXT NOT NULL,
+                last_tick_at REAL NOT NULL,
+                duration_seconds REAL NOT NULL,
+                processed_count INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS queue_controls (
+                queue TEXT PRIMARY KEY,
+                paused INTEGER NOT NULL DEFAULT 0,
+                updated_at REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS queue_rate_limits (
+                queue TEXT NOT NULL,
+                limit_key TEXT NOT NULL,
+                tokens REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                PRIMARY KEY (queue, limit_key)
             );
         """)
         columns = {
@@ -262,6 +330,10 @@ class SQLiteBroker:
         await self._connection.execute(
             "CREATE INDEX IF NOT EXISTS idx_messages_cleanup "
             "ON messages(queue, status, cleanup_at)"
+        )
+        await self._connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_messages_delayed "
+            "ON messages(status, available_at)"
         )
         await self._connection.commit()
         await apply_sqlite_migrations(self._connection)
@@ -343,6 +415,17 @@ class SQLiteBroker:
         config = self._queue_config(queue).auto_cleanup
         return self._default_auto_cleanup if config is None else config
 
+    def _inline_maintenance_enabled(self, queue: str) -> bool:
+        return resolve_inline_maintenance_enabled(
+            self._queue_config(queue), default=self._default_inline_maintenance
+        )
+
+    def _inline_maintenance_interval_seconds(self, queue: str) -> float:
+        return resolve_inline_maintenance_interval_seconds(
+            self._queue_config(queue),
+            default_seconds=self._default_inline_maintenance_interval,
+        )
+
     def _configure_submission_stores(
         self,
         submission_store: Any | None,
@@ -398,6 +481,8 @@ class SQLiteBroker:
                 "max_attempts": message.max_attempts,
                 "payload_schema_name": message.payload_schema_name,
                 "payload_schema_version": message.payload_schema_version,
+                "priority": message.priority,
+                "rate_limit_key": message.rate_limit_key,
             }
         )
 
@@ -434,6 +519,8 @@ class SQLiteBroker:
             max_attempts=data["max_attempts"],
             payload_schema_name=data.get("payload_schema_name"),
             payload_schema_version=data.get("payload_schema_version"),
+            priority=data.get("priority", 0),
+            rate_limit_key=data.get("rate_limit_key"),
         )
 
     async def submit(
@@ -452,6 +539,8 @@ class SQLiteBroker:
         workflow_id: str | None = None,
         parent_id: str | None = None,
         payload_type: type[Any] | None = None,
+        priority: int = _PRIORITY_UNSET,
+        rate_limit_key: str | None = _RATE_LIMIT_KEY_UNSET,
     ) -> SubmitResult:
         """Submit one draft or use the legacy keyword form.
 
@@ -479,6 +568,8 @@ class SQLiteBroker:
                     )
                 )
                 or payload is not PAYLOAD_UNSET
+                or priority is not _PRIORITY_UNSET
+                or rate_limit_key is not _RATE_LIMIT_KEY_UNSET
             ):
                 raise ValidationError("提交草稿不能与关键字参数混用")
             if not isinstance(submission, SubmitRequest):
@@ -499,12 +590,30 @@ class SQLiteBroker:
             workflow_id=workflow_id,
             parent_id=parent_id,
             payload_type=payload_type,
+            priority=0 if priority is _PRIORITY_UNSET else priority,
+            rate_limit_key=None
+            if rate_limit_key is _RATE_LIMIT_KEY_UNSET
+            else rate_limit_key,
         )
 
     async def submit_from(self, message: TaskMessage, **overrides: Any) -> SubmitResult:
         """Derive and submit a fresh draft from an immutable persisted message."""
 
         return await self.submit(message.clone(**overrides))
+
+    def _validate_submission(
+        self, request: SubmitRequest
+    ) -> ValidatedSubmissionParameters:
+        self._ensure_open()
+        return validate_submission_request(
+            request,
+            validate_queue=self._validate_queue,
+            queue_config=self._queue_config,
+            has_queue_config=request.queue in self._queues,
+            default_dedup_ttl=self._default_dedup_ttl,
+            serializer=self._serializer,
+            ensure_store=self._submission_store_for,
+        )
 
     async def _prepare_submission(
         self,
@@ -523,36 +632,31 @@ class SQLiteBroker:
         payload_type: type[Any] | None = None,
         payload_schema_name: str | None = None,
         payload_schema_version: str | None = None,
+        priority: int = 0,
+        rate_limit_key: str | None = None,
     ) -> tuple[PreparedSubmission, TaskMessage]:
         """校验请求、生成 ID 并序列化；不在此处执行持久化。"""
-        self._ensure_open()
-        self._validate_queue(queue)
-        if (dedup_key is None) != (dedup_scope is None):
-            raise ValidationError("dedup_key 与 dedup_scope 必须同时提供")
-        config = self._queue_config(queue)
-        ttl = (
-            (
-                config.default_dedup_ttl
-                if queue in self._queues
-                else self._default_dedup_ttl
+        validated = self._validate_submission(
+            SubmitRequest(
+                queue=queue,
+                payload=payload,
+                metadata=metadata,
+                dedup_key=dedup_key,
+                dedup_scope=dedup_scope,
+                dedup_ttl=dedup_ttl,
+                expires_at=expires_at,
+                max_attempts=max_attempts,
+                workflow_id=workflow_id,
+                parent_id=parent_id,
+                delay=delay,
+                payload_type=payload_type,
+                payload_schema_name=payload_schema_name,
+                payload_schema_version=payload_schema_version,
+                priority=priority,
+                rate_limit_key=rate_limit_key,
             )
-            if dedup_ttl is None
-            else dedup_ttl
         )
-        if ttl is not None and not isinstance(ttl, timedelta):
-            raise ValidationError("dedup_ttl 必须是 timedelta")
-        if dedup_key is not None and (ttl is None or ttl.total_seconds() <= 0):
-            raise ValidationError("启用去重时必须提供正数 dedup_ttl 或配置默认值")
-        attempts = max_attempts if max_attempts is not None else config.max_attempts
-        if isinstance(attempts, bool) or not isinstance(attempts, int) or attempts < 1:
-            raise ValidationError("max_attempts 必须大于等于 1")
         now = self._now()
-        if delay is not None and not isinstance(delay, timedelta):
-            raise ValidationError("delay 必须是 timedelta")
-        if delay is not None and delay.total_seconds() < 0:
-            raise ValidationError("delay 不能为负数")
-        if expires_at is not None and expires_at.tzinfo is None:
-            raise ValidationError("expires_at 必须带时区")
         available_at = now + delay if delay and delay.total_seconds() > 0 else None
         if expires_at is not None and _timestamp(expires_at) <= _timestamp(now):
             # 已过期消息仍可审计，但不应先作为 READY 出现。
@@ -561,11 +665,10 @@ class SQLiteBroker:
             initial_status = MessageStatus.DELAYED
         else:
             initial_status = MessageStatus.READY
-        encoded_payload, schema = normalize_payload(payload, payload_type=payload_type)
         message = TaskMessage(
             self._id_factory(),
             queue,
-            encoded_payload,
+            validated.encoded_payload,
             metadata or {},
             dedup_key,
             dedup_scope,
@@ -573,19 +676,14 @@ class SQLiteBroker:
             parent_id,
             now,
             expires_at,
-            attempts,
+            validated.max_attempts,
             available_at,
-            schema.name if schema else payload_schema_name,
-            schema.version if schema else payload_schema_version,
+            validated.schema_name,
+            validated.schema_version,
+            validated.priority,
+            validated.rate_limit_key,
         )
         envelope = self._message_json(message)
-        if (
-            config.max_payload_bytes is not None
-            and len(self._serializer.dumps(encoded_payload)) > config.max_payload_bytes
-        ):
-            raise ValidationError(
-                f"payload 超过 queue {queue!r} 的 max_payload_bytes 限制"
-            )
         prepared = PreparedSubmission(
             message.id,
             queue,
@@ -595,13 +693,18 @@ class SQLiteBroker:
             int(_timestamp(expires_at) * 1000) if expires_at else None,
             dedup_scope,
             dedup_key,
-            int(ttl.total_seconds() * 1000) if ttl else None,
-            attempts,
+            int(validated.dedup_ttl.total_seconds() * 1000)
+            if validated.dedup_ttl
+            else None,
+            validated.max_attempts,
             self._serializer.name,
             self._serializer.version,
             int(_timestamp(available_at) * 1000) if available_at else None,
             workflow_id=message.workflow_id,
             parent_id=message.parent_id,
+            max_queue_size=validated.config.max_queue_size,
+            priority=validated.priority,
+            rate_limit_key=validated.rate_limit_key,
         )
         return prepared, message
 
@@ -703,10 +806,43 @@ class SQLiteBroker:
         *,
         queues: Iterable[str] | None = None,
         interval: timedelta = timedelta(seconds=1),
+        instance_id: str | None = None,
     ) -> BackendScheduler:
         """Create a backend-only lifecycle scheduler."""
 
-        return BackendScheduler(self, queues=queues, interval=interval)
+        return BackendScheduler(
+            self, queues=queues, interval=interval, instance_id=instance_id
+        )
+
+    async def _record_scheduler_heartbeat(
+        self,
+        *,
+        instance_id: str,
+        duration_seconds: float,
+        processed_count: int,
+    ) -> None:
+        self._ensure_open()
+        await self.start()
+        now = self._now()
+        async with self._lock:
+            assert self._connection is not None
+            await self._connection.execute(
+                "INSERT INTO scheduler_heartbeats "
+                "(id, instance_id, last_tick_at, duration_seconds, processed_count) "
+                "VALUES (1, ?, ?, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET "
+                "instance_id=excluded.instance_id, "
+                "last_tick_at=excluded.last_tick_at, "
+                "duration_seconds=excluded.duration_seconds, "
+                "processed_count=excluded.processed_count",
+                (
+                    instance_id,
+                    _timestamp(now),
+                    float(duration_seconds),
+                    int(processed_count),
+                ),
+            )
+            await self._connection.commit()
 
     async def _scheduler_queues(self) -> tuple[str, ...]:
         """Discover every queue with persisted message state."""
@@ -724,7 +860,7 @@ class SQLiteBroker:
 
     def worker(
         self,
-        queue: str,
+        queue: QueueTarget,
         handler: Handler,
         *,
         concurrency: int | None = None,
@@ -733,30 +869,38 @@ class SQLiteBroker:
         retry_policy: RetryPolicy | None = None,
         heartbeat_seconds: float | None = None,
         payload_type: type[Any] | None = None,
+        handler_timeout: float | timedelta | None = None,
+        around_handle: Iterable[AroundHandleInterceptor] | None = None,
+        scheduling_policy: QueueSchedulingPolicy | str | None = None,
     ) -> TaskWorker:
         """创建一个真正受 ``concurrency`` 限制的 Worker。"""
-        selected = options or ConsumerOptions(
-            lease_seconds=self._queue_config(queue).lease.total_seconds()
+        effective_concurrency = (
+            concurrency
+            if concurrency is not None
+            else (
+                options.concurrency
+                if options is not None
+                else ConsumerOptions().concurrency
+            )
         )
-        if retry_policy is None and queue in self._queues:
-            retry_policy = self._queue_config(queue).retry_policy
         return TaskWorker(
             self,
             queue,
             handler,
-            concurrency=concurrency
-            if concurrency is not None
-            else selected.concurrency,
+            concurrency=effective_concurrency,
             consumer_id=consumer_id,
-            options=selected,
+            options=options,
             retry_policy=retry_policy,
             heartbeat_seconds=heartbeat_seconds,
             payload_type=payload_type,
+            handler_timeout=handler_timeout,
+            around_handle=around_handle,
+            scheduling_policy=scheduling_policy,
         )
 
     async def run(
         self,
-        queue: str,
+        queue: QueueTarget,
         handler: Handler,
         *,
         concurrency: int | None = None,
@@ -765,8 +909,13 @@ class SQLiteBroker:
         retry_policy: RetryPolicy | None = None,
         heartbeat_seconds: float | None = None,
         payload_type: type[Any] | None = None,
+        handler_timeout: float | timedelta | None = None,
+        shutdown_timeout: float | timedelta | None = None,
+        handle_signals: bool = False,
+        around_handle: Iterable[AroundHandleInterceptor] | None = None,
+        scheduling_policy: QueueSchedulingPolicy | str | None = None,
     ) -> None:
-        """运行 Worker，直到调用方取消任务或调用 Worker.close()。"""
+        """运行 Worker，直到调用方取消任务、收到停机信号或调用 Worker.close()。"""
         await self.worker(
             queue,
             handler,
@@ -776,7 +925,10 @@ class SQLiteBroker:
             retry_policy=retry_policy,
             heartbeat_seconds=heartbeat_seconds,
             payload_type=payload_type,
-        ).run()
+            handler_timeout=handler_timeout,
+            around_handle=around_handle,
+            scheduling_policy=scheduling_policy,
+        ).run(shutdown_timeout=shutdown_timeout, handle_signals=handle_signals)
 
     async def _claim(
         self, queue: str, consumer_id: str, lease_seconds: float
@@ -843,10 +995,12 @@ class SQLiteBroker:
     ) -> tuple[int, list[_MaintenanceEvent]]:
         return await self._maintenance.maintain(cursor, now, queue, inline=inline)
 
-    async def maintain(self, queue: str | None = None) -> int:
+    async def maintain(
+        self, queue: str | None = None, *, batch_size: int | None = None
+    ) -> int:
         """按需运行维护；生产部署可周期性调用此方法。"""
 
-        return await self._maintenance.run(queue)
+        return await self._maintenance.run(queue, batch_size=batch_size)
 
     async def cleanup(
         self, queue: str | None = None, *, limit: int | None = None
@@ -854,6 +1008,87 @@ class SQLiteBroker:
         """按配置的保留策略批量清理已到期的终态消息。"""
 
         return await self._maintenance.cleanup(queue, limit=limit)
+
+    async def cancel_message(
+        self, message_id: str, *, reason: str | None = None
+    ) -> CancelResult:
+        """原子撤销处于 READY 或 DELAYED 状态的消息，绝不干扰在途或终态消息。"""
+
+        return await self._state_machine.cancel_message(message_id, reason=reason)
+
+    async def _set_queue_paused(self, queue: str, *, paused: bool) -> bool:
+        self._ensure_open()
+        self._validate_queue(queue)
+        await self.start()
+        now = self._now()
+        target = 1 if paused else 0
+        async with self._lock:
+            assert self._connection is not None
+            async with sqlite_transaction(self._connection) as cursor:
+                row = await (
+                    await cursor.execute(
+                        "SELECT paused FROM queue_controls WHERE queue=?",
+                        (queue,),
+                    )
+                ).fetchone()
+                was_paused = row is not None and int(row[0]) == 1
+                await cursor.execute(
+                    "INSERT INTO queue_controls(queue, paused, updated_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(queue) DO UPDATE SET paused=excluded.paused, updated_at=excluded.updated_at",
+                    (queue, target, _timestamp(now)),
+                )
+        return was_paused != paused
+
+    async def pause_queue(self, queue: str) -> None:
+        """持久化暂停指定队列；不再领取新消息，已投递与新提交不受影响。"""
+        if await self._set_queue_paused(queue, paused=True):
+            await queue_event(
+                self.middleware,
+                "queue_paused",
+                queue,
+                status="paused",
+                backend="sqlite",
+                event_sink=self.event_sink,
+            )
+
+    async def resume_queue(self, queue: str) -> None:
+        """恢复已暂停的队列，使待处理消息立即重新可被消费。"""
+        if await self._set_queue_paused(queue, paused=False):
+            await queue_event(
+                self.middleware,
+                "queue_resumed",
+                queue,
+                status="active",
+                backend="sqlite",
+                event_sink=self.event_sink,
+            )
+
+    async def is_queue_paused(self, queue: str) -> bool:
+        """读取持久化队列暂停状态。"""
+        self._ensure_open()
+        self._validate_queue(queue)
+        await self.start()
+        async with self._lock:
+            assert self._connection is not None
+            return await self._is_queue_paused_in_connection(self._connection, queue)
+
+    async def _is_queue_paused_in_connection(
+        self, connection: aiosqlite.Connection, queue: str
+    ) -> bool:
+        table_row = await (
+            await connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='queue_controls'"
+            )
+        ).fetchone()
+        if table_row is None:
+            return False
+        row = await (
+            await connection.execute(
+                "SELECT paused FROM queue_controls WHERE queue=?",
+                (queue,),
+            )
+        ).fetchone()
+        return row is not None and int(row[0]) == 1
 
     async def _finish(
         self,
@@ -919,10 +1154,11 @@ class SQLiteBroker:
             )
         ).fetchone()
         assert dead_row is not None and expired_row is not None
-        ready, leased, delayed = (
+        ready, leased, delayed, paused = (
             await count(MessageStatus.READY),
             await count(MessageStatus.LEASED),
             await count(MessageStatus.DELAYED),
+            await self._is_queue_paused_in_connection(connection, queue),
         )
         return QueueStats(
             queue,
@@ -937,6 +1173,7 @@ class SQLiteBroker:
             values["reclaimed_total"],
             values["dead_lettered_total"],
             delayed,
+            paused=paused,
         )
 
     async def inspect(self, queue: str) -> QueueStats:
@@ -1193,9 +1430,20 @@ class SQLiteBroker:
             else None,
         )
 
-    async def health_check(self) -> HealthReport:
+    async def health_check(
+        self,
+        *,
+        scheduler_stale_after: float | timedelta | None = None,
+        scheduler_error_after: float | timedelta | None = None,
+    ) -> HealthReport:
         """Run non-mutating checks for the SQLite connection and persisted data."""
 
+        stale_after, error_after = resolve_scheduler_thresholds(
+            default_stale_after=self._scheduler_stale_after,
+            default_error_after=self._scheduler_error_after,
+            stale_after=scheduler_stale_after,
+            error_after=scheduler_error_after,
+        )
         if self._closed:
             return HealthReport(
                 False,
@@ -1221,6 +1469,21 @@ class SQLiteBroker:
                         "SELECT DISTINCT serializer_name, serializer_version FROM messages"
                     )
                 ).fetchall()
+                scheduler_table = await (
+                    await connection.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table' AND name='scheduler_heartbeats'"
+                    )
+                ).fetchone()
+                scheduler_row = (
+                    await (
+                        await connection.execute(
+                            "SELECT instance_id, last_tick_at, duration_seconds, processed_count "
+                            "FROM scheduler_heartbeats WHERE id=1"
+                        )
+                    ).fetchone()
+                    if scheduler_table is not None
+                    else None
+                )
         except Exception as exc:  # noqa: BLE001 - report driver failures as diagnostics
             return HealthReport(
                 False,
@@ -1275,6 +1538,30 @@ class SQLiteBroker:
                 None if not unavailable else "messages require unavailable serializers",
             )
         )
+        try:
+            heartbeat = (
+                None
+                if scheduler_row is None
+                else SchedulerHeartbeat(
+                    instance_id=str(scheduler_row["instance_id"]),
+                    last_tick_at=_datetime(float(scheduler_row["last_tick_at"]))
+                    or utc_now(),
+                    duration_seconds=float(scheduler_row["duration_seconds"]),
+                    processed_count=int(scheduler_row["processed_count"]),
+                )
+            )
+            checks.append(
+                scheduler_health_check(
+                    heartbeat,
+                    now=self._now() if heartbeat is not None else None,
+                    stale_after=stale_after,
+                    error_after=error_after,
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 - report corrupted scheduler metadata cleanly
+            checks.append(
+                HealthCheck("scheduler", "error", f"{type(exc).__name__}: {exc}")
+            )
         return HealthReport(
             all(check.status != "error" for check in checks),
             "sqlite",
@@ -1311,6 +1598,14 @@ class SQLiteBroker:
                     "leased_without_lease",
                     "SELECT id FROM messages WHERE queue=? AND status='leased' AND (lease_until IS NULL OR delivery_id IS NULL OR lease_token IS NULL)",
                 ),
+                (
+                    "cancelled_with_active_state",
+                    (
+                        "SELECT id FROM messages WHERE queue=? AND status='cancelled' AND "
+                        "(available_at IS NOT NULL OR consumer_id IS NOT NULL OR delivery_id IS NOT NULL "
+                        "OR lease_token IS NOT NULL OR claimed_at IS NOT NULL OR lease_until IS NOT NULL)"
+                    ),
+                ),
             )
             for name, query in queries:
                 rows = await (
@@ -1343,9 +1638,7 @@ class SQLiteBroker:
         now = _timestamp(self._now())
         async with self._lock:
             assert self._connection is not None
-            cursor = await self._connection.cursor()
-            await cursor.execute("BEGIN IMMEDIATE")
-            try:
+            async with sqlite_transaction(self._connection) as cursor:
                 for issue in repairable:
                     if issue.name == "missing_dead_letter":
                         row = await (
@@ -1396,17 +1689,20 @@ class SQLiteBroker:
                             "DELETE FROM expired_messages WHERE queue=? AND message_id=?",
                             (queue, issue.message_id),
                         )
+                    elif issue.name == "cancelled_with_active_state":
+                        await cursor.execute(
+                            "UPDATE messages SET available_at=NULL, consumer_id=NULL, delivery_id=NULL, "
+                            "lease_token=NULL, claimed_at=NULL, lease_until=NULL "
+                            "WHERE id=? AND status='cancelled'",
+                            (issue.message_id,),
+                        )
                     elif issue.name == "missing_index" and issue.detail:
                         definitions = {
-                            "idx_messages_claim": "CREATE INDEX IF NOT EXISTS idx_messages_claim ON messages(queue, status, created_at)",
+                            "idx_messages_claim": "CREATE INDEX IF NOT EXISTS idx_messages_claim ON messages(queue, status, priority DESC, created_at, id)",
                             "idx_messages_lease": "CREATE INDEX IF NOT EXISTS idx_messages_lease ON messages(status, lease_until)",
                             "idx_messages_expiry": "CREATE INDEX IF NOT EXISTS idx_messages_expiry ON messages(status, expires_at)",
                         }
                         await cursor.execute(definitions[issue.detail])
-                await cursor.execute("COMMIT")
-            except Exception:
-                await cursor.execute("ROLLBACK")
-                raise
         return RepairReport(queue, "sqlite", None, False, repairable)
 
 

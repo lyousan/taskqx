@@ -9,8 +9,28 @@ from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Any, Generic, TypeVar, cast
 
+from .errors import ValidationError
+
 _UNSET = object()
 _PageItem = TypeVar("_PageItem")
+
+
+def validate_priority(priority: Any) -> int:
+    """Validate that message priority is a non-boolean integer."""
+
+    if isinstance(priority, bool) or not isinstance(priority, int):
+        raise ValidationError("priority 必须为整数")
+    return priority
+
+
+def validate_rate_limit_key(rate_limit_key: Any) -> str | None:
+    """Validate that optional ``rate_limit_key`` is a non-empty string or ``None``."""
+
+    if rate_limit_key is None:
+        return None
+    if not isinstance(rate_limit_key, str) or not rate_limit_key:
+        raise ValidationError("rate_limit_key 必须为非空字符串或 None")
+    return rate_limit_key
 
 
 def utc_now() -> datetime:
@@ -28,6 +48,7 @@ class MessageStatus(str, Enum):
     ACKED = "acked"
     DEAD_LETTERED = "dead_lettered"
     EXPIRED = "expired"
+    CANCELLED = "cancelled"
 
 
 class SubmitDecision(str, Enum):
@@ -66,6 +87,12 @@ class TaskMessage:
     available_at: datetime | None = None
     payload_schema_name: str | None = None
     payload_schema_version: str | None = None
+    priority: int = 0
+    rate_limit_key: str | None = None
+
+    def __post_init__(self) -> None:
+        validate_priority(self.priority)
+        validate_rate_limit_key(self.rate_limit_key)
 
     def clone(
         self,
@@ -82,6 +109,8 @@ class TaskMessage:
         max_attempts: int | None | object = _UNSET,
         delay: timedelta | None | object = _UNSET,
         payload_type: type[Any] | None = None,
+        priority: int | object = _UNSET,
+        rate_limit_key: str | None | object = _UNSET,
     ) -> SubmitRequest:
         """Return an isolated submission draft derived from this message.
 
@@ -122,6 +151,12 @@ class TaskMessage:
                 None
                 if changed_payload or payload_type is not None
                 else self.payload_schema_version
+            ),
+            priority=self.priority if priority is _UNSET else cast(int, priority),
+            rate_limit_key=(
+                self.rate_limit_key
+                if rate_limit_key is _UNSET
+                else cast(str | None, rate_limit_key)
             ),
         )
 
@@ -191,6 +226,8 @@ class SubmitRequest:
     payload_type: type[Any] | None = None
     payload_schema_name: str | None = None
     payload_schema_version: str | None = None
+    priority: int = 0
+    rate_limit_key: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -203,6 +240,16 @@ class SubmitResult:
     existing_message_id: str | None = None
     stream_entry_id: str | None = None
     dedup_expires_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CancelResult:
+    """一次消息取消操作的确定性结果。"""
+
+    message_id: str
+    cancelled: bool
+    status: MessageStatus | None
+    reason: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -250,6 +297,7 @@ class QueueStats:
     reclaimed_total: int
     dead_lettered_total: int
     delayed: int = 0
+    paused: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -275,5 +323,18 @@ class ExpiredMessage:
     attempt: int
 
 
+@dataclass(frozen=True, slots=True)
+class AdminBatchResult:
+    """有界批量 DLQ/EQ 运维操作的结构化统计结果。"""
+
+    queue: str
+    dry_run: bool
+    matched: int
+    processed: int
+    skipped: int
+    errors: tuple[str, ...] = ()
+    message_ids: tuple[str, ...] = ()
+
+
 # Kept as a compatibility import for callers that group public models under types.
-from .config import AutoCleanupConfig, QueueConfig  # noqa: F401
+from .config import AutoCleanupConfig, QueueConfig, RateLimitConfig  # noqa: F401

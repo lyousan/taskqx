@@ -19,6 +19,7 @@ from taskqx import (
     JsonSerializer,
     LeaseLostError,
     QueueConfig,
+    RateLimitConfig,
     RedisBroker,
     RedisStringDedupSubmissionStore,
     RedisSubmissionStore,
@@ -1411,3 +1412,680 @@ async def test_redis_expired_and_dead_letter_cleanup_and_background_sweep(
         fast_broker._queue_key("jobs", "cleanup:acked")
     ) == 0
     await fast_broker._maintenance.close()
+
+
+@pytest.mark.asyncio
+async def test_redis_scripts_use_evalsha_and_recover_after_script_flush(
+    broker: RedisBroker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: list[str] = []
+    original_evalsha = broker._redis.evalsha
+    original_script_load = broker._redis.script_load
+
+    async def tracked_eval(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("Redis client with evalsha must not fall back to eval")
+
+    async def tracked_evalsha(*args: object, **kwargs: object) -> object:
+        events.append("evalsha")
+        return await original_evalsha(*args, **kwargs)
+
+    async def tracked_script_load(*args: object, **kwargs: object) -> object:
+        events.append("script_load")
+        return await original_script_load(*args, **kwargs)
+
+    monkeypatch.setattr(broker._redis, "eval", tracked_eval)
+    monkeypatch.setattr(broker._redis, "evalsha", tracked_evalsha)
+    monkeypatch.setattr(broker._redis, "script_load", tracked_script_load)
+
+    await broker._redis.script_flush()
+    first = await broker.submit(queue="jobs", payload={"step": 1})
+    assert "evalsha" in events and "script_load" in events
+
+    events.clear()
+    second = await broker.submit(queue="jobs", payload={"step": 2})
+    assert second.accepted
+    assert events == ["evalsha"]
+
+    # Flush again mid-flight; claim, reject, maintain, and replay must reload and recover.
+    await broker._redis.script_flush()
+    events.clear()
+    delivery = await receive(broker)
+    assert delivery.message.id == first.message_id
+    assert await delivery.reject(reason="flush-test") is FinishOutcome.DEAD_LETTERED
+    assert "script_load" in events
+
+    await broker._redis.script_flush()
+    events.clear()
+    await broker.admin.replay_dead_letter("jobs", first.message_id, dedup_mode="remove")
+    assert "script_load" in events
+
+    d1 = await receive(broker)
+    assert await d1.ack() is FinishOutcome.ACKED
+    d2 = await receive(broker)
+    assert await d2.ack() is FinishOutcome.ACKED
+    assert {d1.message.id, d2.message.id} == {first.message_id, second.message_id}
+    assert (await broker.inspect("jobs")).acked_total == 2
+
+
+@pytest.mark.asyncio
+async def test_redis_maintenance_processes_bounded_batch_with_one_lua_call_per_category(
+    broker: RedisBroker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+
+    from taskqx.broker.redis_scripts import (
+        CLEANUP_ACKED_BATCH,
+        DUE_DELAYED_BATCH,
+        EXPIRE_BATCH,
+        RECLAIM_LEASE_BATCH,
+    )
+
+    with pytest.raises(ValidationError, match="maintenance_batch_size"):
+        RedisBroker(broker._redis, namespace=broker._namespace, maintenance_batch_size=0)
+    with pytest.raises(ValidationError, match="maintenance_batch_size"):
+        RedisBroker(broker._redis, namespace=broker._namespace, maintenance_batch_size=True)  # type: ignore[arg-type]
+
+    bounded = RedisBroker(
+        broker._redis,
+        namespace=broker._namespace,
+        maintenance_batch_size=3,
+        default_ack_tombstone_ttl=timedelta(milliseconds=120),
+    )
+    with pytest.raises(ValidationError, match="batch_size"):
+        await bounded.maintain("jobs", batch_size=0)
+
+    for index in range(5):
+        await bounded.submit(queue="jobs", payload={"kind": "acked", "i": index})
+        ack_delivery = await bounded.consumer("jobs").__anext__()
+        assert ack_delivery.message.payload["kind"] == "acked"
+        assert await ack_delivery.ack() is FinishOutcome.ACKED
+
+    for index in range(5):
+        await bounded.submit(queue="jobs", payload={"kind": "lease", "i": index})
+        lease_delivery = await bounded.consumer(
+            "jobs", options=ConsumerOptions(lease_seconds=0.12)
+        ).__anext__()
+        assert lease_delivery.message.payload["kind"] == "lease"
+
+    now = await redis_now(bounded)
+    for index in range(5):
+        await bounded.submit(
+            queue="jobs",
+            payload={"kind": "delayed", "i": index},
+            delay=timedelta(milliseconds=120),
+        )
+        await bounded.submit(
+            queue="jobs",
+            payload={"kind": "expiry", "i": index},
+            expires_at=now + timedelta(milliseconds=120),
+        )
+
+    await asyncio.sleep(0.18)
+
+    # Pre-warm batch scripts so we can count exact steady-state evalsha calls.
+    sha_to_name = {
+        hashlib.sha1(script.encode("utf-8")).hexdigest(): name
+        for name, script in (
+            ("due_delayed_batch", DUE_DELAYED_BATCH),
+            ("expire_batch", EXPIRE_BATCH),
+            ("reclaim_lease_batch", RECLAIM_LEASE_BATCH),
+            ("cleanup_acked_batch", CLEANUP_ACKED_BATCH),
+        )
+    }
+    for script in (
+        DUE_DELAYED_BATCH,
+        EXPIRE_BATCH,
+        RECLAIM_LEASE_BATCH,
+        CLEANUP_ACKED_BATCH,
+    ):
+        await bounded._redis.script_load(script)
+
+    evalsha_counts: dict[str, int] = {}
+    zrange_calls: list[tuple[str, int | None, int | None]] = []
+    original_evalsha = bounded._redis.evalsha
+    original_zrangebyscore = bounded._redis.zrangebyscore
+
+    async def spy_evalsha(sha: str, numkeys: int, *items: object) -> object:
+        name = sha_to_name.get(sha, sha)
+        evalsha_counts[name] = evalsha_counts.get(name, 0) + 1
+        return await original_evalsha(sha, numkeys, *items)
+
+    async def spy_zrangebyscore(
+        key: str,
+        min_score: object,
+        max_score: object,
+        start: int | None = None,
+        num: int | None = None,
+        **kwargs: object,
+    ) -> object:
+        zrange_calls.append((key, start, num))
+        return await original_zrangebyscore(
+            key, min_score, max_score, start=start, num=num, **kwargs
+        )
+
+    monkeypatch.setattr(bounded._redis, "evalsha", spy_evalsha)
+    monkeypatch.setattr(bounded._redis, "zrangebyscore", spy_zrangebyscore)
+
+    first_round = await bounded.maintain("jobs")
+    assert first_round == 12
+    assert evalsha_counts == {
+        "due_delayed_batch": 1,
+        "expire_batch": 1,
+        "reclaim_lease_batch": 1,
+        "cleanup_acked_batch": 1,
+    }
+    assert {
+        key.rsplit(":", 1)[-1]: (start, num) for key, start, num in zrange_calls
+    }.items() >= {
+        "delayed": (0, 3),
+        "expiry": (0, 3),
+        "leases": (0, 3),
+        "retention": (0, 3),
+    }.items()
+
+    mid = await bounded.observe_queue("jobs")
+    assert mid.delayed == 2
+    assert mid.leased == 2
+    assert mid.expired == 3
+    assert mid.ready == 8
+    assert mid.reclaimed_total == 3
+
+    second_round = await bounded.maintain("jobs")
+    assert second_round == 8
+    final = await bounded.observe_queue("jobs")
+    assert final.delayed == 0
+    assert final.leased == 0
+    assert final.expired == 5
+    assert final.ready == 10
+    assert final.reclaimed_total == 5
+    assert (await bounded.check_consistency("jobs")).consistent
+
+
+@pytest.mark.asyncio
+async def test_redis_health_check_is_bounded_avoids_full_scan_and_hgetall(
+    broker: RedisBroker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with pytest.raises(ValidationError, match="health_sample_size"):
+        RedisBroker(broker._redis, namespace=broker._namespace, health_sample_size=0)
+    with pytest.raises(ValidationError, match="health_sample_size"):
+        RedisBroker(broker._redis, namespace=broker._namespace, health_sample_size=True)  # type: ignore[arg-type]
+
+    for index in range(30):
+        await broker.submit(queue="jobs", payload={"i": index})
+    for index in range(10):
+        await broker.submit(queue="other", payload={"i": index})
+    # Consume once so consumer groups exist for both queues.
+    await (await receive(broker)).ack()
+    await (await broker.consumer("other").__anext__()).ack()
+
+    writer = RedisBroker(
+        broker._redis, namespace=broker._namespace, serializer=BinaryJsonSerializer()
+    )
+    await writer.submit(queue="jobs", payload={"binary": True})
+
+    reader = RedisBroker(
+        broker._redis,
+        namespace=broker._namespace,
+        health_sample_size=5,
+    )
+    compatible = RedisBroker(
+        broker._redis,
+        namespace=broker._namespace,
+        serializer_registry=SerializerRegistry(
+            [JsonSerializer(), BinaryJsonSerializer()]
+        ),
+        health_sample_size=5,
+    )
+
+    scan_patterns: list[str] = []
+    hgetall_keys: list[str] = []
+    hmget_keys: list[str] = []
+    original_scan = reader._redis.scan
+    original_scan_iter = reader._redis.scan_iter
+    original_hgetall = reader._redis.hgetall
+    original_hmget = reader._redis.hmget
+
+    async def spy_scan(*args: object, **kwargs: object) -> object:
+        scan_patterns.append(str(kwargs.get("match", "")))
+        return await original_scan(*args, **kwargs)
+
+    async def spy_scan_iter(*args: object, **kwargs: object):  # type: ignore[no-untyped-def]
+        scan_patterns.append(str(kwargs.get("match", "")))
+        async for item in original_scan_iter(*args, **kwargs):
+            yield item
+
+    async def spy_hgetall(key: str) -> object:
+        hgetall_keys.append(key)
+        return await original_hgetall(key)
+
+    async def spy_hmget(key: str, *fields: object) -> object:
+        hmget_keys.append(key)
+        return await original_hmget(key, *fields)
+
+    monkeypatch.setattr(reader._redis, "scan", spy_scan)
+    monkeypatch.setattr(reader._redis, "scan_iter", spy_scan_iter)
+    monkeypatch.setattr(reader._redis, "hgetall", spy_hgetall)
+    monkeypatch.setattr(reader._redis, "hmget", spy_hmget)
+
+    report = await reader.health_check()
+    checks = {check.name: check for check in report.checks}
+    assert not report.healthy
+    assert checks["serializer_registry"].status == "error"
+    assert "binary-json@7" in (checks["serializer_registry"].detail or "")
+    assert checks["unrecoverable_errors"].status == "error"
+    assert scan_patterns == []
+    assert [k for k in hgetall_keys if ":message:" in k] == []
+    assert 0 < len(hmget_keys) <= 5
+
+    hmget_keys.clear()
+    compatible_report = await compatible.health_check()
+    compatible_checks = {check.name: check for check in compatible_report.checks}
+    assert compatible_report.healthy
+    assert compatible_checks["serializer_registry"].status == "ok"
+    assert compatible_checks["legacy_serializer_identity"].status == "ok"
+    assert scan_patterns == []
+    assert [k for k in hgetall_keys if ":message:" in k] == []
+    assert 0 < len(hmget_keys) <= 5
+
+
+@pytest.mark.asyncio
+async def test_redis_delete_queue_never_scans_namespace_dedup_keys(
+    broker: RedisBroker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    short = await broker.submit(
+        queue="jobs",
+        payload={"kind": "short"},
+        dedup_scope="s",
+        dedup_key="short",
+        dedup_ttl=timedelta(milliseconds=20),
+    )
+    active = await broker.submit(
+        queue="jobs",
+        payload={"kind": "active"},
+        dedup_scope="s",
+        dedup_key="active",
+        dedup_ttl=timedelta(minutes=5),
+    )
+    replaced = await broker.submit(
+        queue="jobs",
+        payload={"kind": "replaced"},
+        dedup_scope="s",
+        dedup_key="old-key",
+        dedup_ttl=timedelta(minutes=5),
+    )
+    # Consume in FIFO order and reject the third message so we can test replay dedup replacement.
+    d1 = await receive(broker)
+    await d1.ack()
+    d2 = await receive(broker)
+    await d2.ack()
+    d3 = await receive(broker)
+    assert d3.message.id == replaced.message_id
+    await d3.reject(reason="replace-dedup")
+    await broker.admin.replay_dead_letter(
+        "jobs",
+        replaced.message_id,
+        dedup_mode="replace",
+        dedup_scope="s",
+        dedup_key="new-key",
+        dedup_ttl=timedelta(minutes=5),
+    )
+
+    other = await broker.submit(
+        queue="other",
+        payload={"kind": "other"},
+        dedup_scope="s",
+        dedup_key="other-key",
+        dedup_ttl=timedelta(minutes=5),
+    )
+
+    await asyncio.sleep(0.04)
+    await broker.cleanup("jobs")
+    assert (
+        await broker._redis.zcard(broker._queue_key("jobs", "dedup-index"))
+    ) == 2
+
+    scan_patterns: list[str] = []
+    original_scan = broker._redis.scan
+    original_scan_iter = broker._redis.scan_iter
+
+    async def spy_scan(*args: object, **kwargs: object) -> object:
+        scan_patterns.append(str(kwargs.get("match", "")))
+        return await original_scan(*args, **kwargs)
+
+    async def spy_scan_iter(*args: object, **kwargs: object):  # type: ignore[no-untyped-def]
+        scan_patterns.append(str(kwargs.get("match", "")))
+        async for item in original_scan_iter(*args, **kwargs):
+            yield item
+
+    monkeypatch.setattr(broker._redis, "scan", spy_scan)
+    monkeypatch.setattr(broker._redis, "scan_iter", spy_scan_iter)
+
+    deleted = await broker.admin.delete_queue("jobs")
+    assert deleted == 3
+    assert all("dedup" not in pattern for pattern in scan_patterns)
+    assert await broker.inspect_message(short.message_id) is None
+    assert await broker.inspect_message(active.message_id) is None
+    assert await broker.inspect_message(replaced.message_id) is None
+    assert await broker._redis.exists(broker._queue_key("jobs", "serializers")) == 0
+    assert await broker._redis.exists(broker._queue_key("jobs", "dedup-index")) == 0
+    assert [q.queue for q in (await broker.list_queues()).items] == ["other"]
+
+    # Both active and replay-replaced dedup keys for deleted queue are cleared.
+    assert (
+        await broker.submit(
+            queue="jobs",
+            payload={"re": 1},
+            dedup_scope="s",
+            dedup_key="active",
+            dedup_ttl=timedelta(minutes=5),
+        )
+    ).accepted
+    assert (
+        await broker.submit(
+            queue="jobs",
+            payload={"re": 2},
+            dedup_scope="s",
+            dedup_key="new-key",
+            dedup_ttl=timedelta(minutes=5),
+        )
+    ).accepted
+
+    # Other queue's message and dedup key are completely untouched.
+    assert await broker.inspect_message(other.message_id) is not None
+    dup_other = await broker.submit(
+        queue="other",
+        payload={"dup": True},
+        dedup_scope="s",
+        dedup_key="other-key",
+        dedup_ttl=timedelta(minutes=5),
+    )
+    assert not dup_other.accepted and dup_other.existing_message_id == other.message_id
+
+
+@pytest.mark.asyncio
+async def test_redis_cancelled_and_cleanup_cancelled_consistency_repair(
+    broker: RedisBroker,
+) -> None:
+    ttl_broker = RedisBroker(
+        broker._redis,
+        namespace=broker._namespace,
+        auto_cleanup=AutoCleanupConfig(cancelled_ttl=timedelta(seconds=60)),
+    )
+    cancelled = await ttl_broker.submit(queue="jobs", payload={"kind": "cancelled"})
+    assert (await ttl_broker.cancel_message(cancelled.message_id, reason="stop")).cancelled
+    assert (await ttl_broker.check_consistency("jobs")).consistent
+
+    # 1. Missing cleanup:cancelled index
+    cleanup_zset = ttl_broker._queue_key("jobs", "cleanup:cancelled")
+    await ttl_broker._redis.zrem(cleanup_zset, cancelled.message_id)
+    report_missing = await ttl_broker.check_consistency("jobs")
+    assert ("missing_cleanup_cancelled_index", cancelled.message_id) in {
+        (issue.name, issue.message_id) for issue in report_missing.issues
+    }
+    dry = await ttl_broker.repair_consistency("jobs")
+    assert dry.dry_run and await ttl_broker._redis.zscore(cleanup_zset, cancelled.message_id) is None
+    await ttl_broker.repair_consistency("jobs", dry_run=False)
+    assert (await ttl_broker.check_consistency("jobs")).consistent
+
+    # 2. Orphan stream entry, stale active fields, and orphan cleanup:cancelled index
+    ready = await ttl_broker.submit(queue="jobs", payload={"kind": "ready"})
+    await ttl_broker._redis.zadd(cleanup_zset, {ready.message_id: 1.0})
+    await ttl_broker._redis.xadd(
+        ttl_broker._queue_key("jobs", "stream"),
+        {"message_id": cancelled.message_id, "envelope": "unused"},
+    )
+    await ttl_broker._redis.hset(
+        ttl_broker._message_key("jobs", cancelled.message_id),
+        mapping={"available_at": "123.0", "lease_until": "456.0", "delivery_id": "d-1"},
+    )
+    corrupted = await ttl_broker.check_consistency("jobs")
+    issue_pairs = {(issue.name, issue.message_id) for issue in corrupted.issues}
+    assert ("orphan_cleanup_cancelled_index", ready.message_id) in issue_pairs
+    assert ("orphan_stream_entry", cancelled.message_id) in issue_pairs
+    assert ("cancelled_with_active_state", cancelled.message_id) in issue_pairs
+
+    await ttl_broker.repair_consistency("jobs", dry_run=False)
+    assert (await ttl_broker.check_consistency("jobs")).consistent
+
+
+@pytest.mark.asyncio
+async def test_redis_claim_lua_guards_against_concurrent_pause_race(
+    broker: RedisBroker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    submitted = await broker.submit(queue="jobs", payload={"race": True})
+    original_xreadgroup = broker._redis.xreadgroup
+
+    async def pause_after_xreadgroup(*args: object, **kwargs: object) -> object:
+        result = await original_xreadgroup(*args, **kwargs)
+        await broker.pause_queue("jobs")
+        return result
+
+    monkeypatch.setattr(broker._redis, "xreadgroup", pause_after_xreadgroup)
+    assert await broker._claim("jobs", "consumer-1", 30.0) is None
+    monkeypatch.setattr(broker._redis, "xreadgroup", original_xreadgroup)
+
+    assert (await broker.check_consistency("jobs")).consistent
+    msg_fields = await broker._redis.hgetall(
+        broker._message_key("jobs", submitted.message_id)
+    )
+    assert msg_fields["status"] == "ready"
+    assert msg_fields["attempt"] == "0"
+
+    await broker.resume_queue("jobs")
+    delivery = await broker.consumer("jobs").__anext__()
+    assert delivery.message.id == submitted.message_id
+    assert delivery.attempt == 1
+    assert await delivery.ack() is FinishOutcome.ACKED
+
+
+@pytest.mark.asyncio
+async def test_redis_priority_out_of_order_claim_keeps_stream_ready_one_to_one_and_handles_race(
+    broker: RedisBroker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    low = await broker.submit(queue="jobs", payload={"tag": "low"}, priority=1)
+    high = await broker.submit(queue="jobs", payload={"tag": "high"}, priority=10)
+
+    # First claim drains high even though low entered stream earlier.
+    consumer = broker.consumer(
+        "jobs", options=ConsumerOptions(lease_seconds=30.0, poll_interval=0.005)
+    )
+    first = await asyncio.wait_for(consumer.__anext__(), timeout=2.0)
+    assert first.message.id == high.message_id
+    assert first.message.priority == 10
+
+    # While `high` is leased and `low` is ready: 1:1 stream <-> ready, zero PEL leak.
+    stream_entries = await broker._redis.xrange(broker._queue_key("jobs", "stream"), "-", "+")
+    assert len(stream_entries) == 1
+    entry_id, entry_fields = stream_entries[0]
+    assert entry_fields["message_id"] == low.message_id
+    low_hash = await broker._redis.hgetall(broker._message_key("jobs", low.message_id))
+    assert low_hash["status"] == "ready" and low_hash["entry_id"] == entry_id
+    high_hash = await broker._redis.hgetall(broker._message_key("jobs", high.message_id))
+    assert high_hash["status"] == "leased" and high_hash["entry_id"] == ""
+    pending = await broker._redis.xpending(
+        broker._queue_key("jobs", "stream"), broker._group_name()
+    )
+    assert int(pending["pending"]) == 0
+    assert (await broker.check_consistency("jobs")).consistent
+
+    # Inject a super-high message between ZRANGE and CLAIM to exercise Lua -3 race recovery.
+    original_zrange = broker._redis.zrange
+    injected = False
+
+    async def inject_super_after_zrange(
+        key: str, start: int, end: int, *args: object, **kwargs: object
+    ) -> object:
+        nonlocal injected
+        res = await original_zrange(key, start, end, *args, **kwargs)
+        if not injected and key == broker._queue_key("jobs", "priority") and start == 0 and end == 0:
+            injected = True
+            await broker.submit(queue="jobs", payload={"tag": "super"}, priority=100)
+        return res
+
+    monkeypatch.setattr(broker._redis, "zrange", inject_super_after_zrange)
+    second = await asyncio.wait_for(consumer.__anext__(), timeout=2.0)
+    monkeypatch.setattr(broker._redis, "zrange", original_zrange)
+    assert second.message.payload["tag"] == "super"
+    assert second.message.priority == 100
+
+    third = await asyncio.wait_for(consumer.__anext__(), timeout=2.0)
+    assert third.message.id == low.message_id
+
+    for delivery in (first, second, third):
+        assert await delivery.ack() is FinishOutcome.ACKED
+    await consumer.close()
+    assert (await broker.check_consistency("jobs")).consistent
+    assert await broker._redis.xlen(broker._queue_key("jobs", "stream")) == 0
+    assert await broker._redis.zcard(broker._queue_key("jobs", "priority")) == 0
+
+
+@pytest.mark.asyncio
+async def test_redis_priority_consistency_detects_and_repairs_priority_index_corruption(
+    broker: RedisBroker,
+) -> None:
+    high = await broker.submit(queue="jobs", payload={"tag": "high"}, priority=12)
+    low = await broker.submit(queue="jobs", payload={"tag": "low"}, priority=1)
+    done = await broker.submit(queue="jobs", payload={"tag": "done"}, priority=20)
+    consumer = broker.consumer(
+        "jobs", options=ConsumerOptions(lease_seconds=10.0, poll_interval=0.005)
+    )
+    d_done = await asyncio.wait_for(consumer.__anext__(), timeout=2.0)
+    assert d_done.message.id == done.message_id
+    await d_done.ack()
+    await consumer.close()
+
+    prio_key = broker._queue_key("jobs", "priority")
+    high_member = await broker._redis.hget(
+        broker._message_key("jobs", high.message_id), "priority_member"
+    )
+    assert high_member
+    # 1. Missing priority index on ready message
+    await broker._redis.zrem(prio_key, high_member)
+    # 2. Stale priority index member on ready message
+    low_member = await broker._redis.hget(
+        broker._message_key("jobs", low.message_id), "priority_member"
+    )
+    assert low_member
+    await broker._redis.zrem(prio_key, low_member)
+    await broker._redis.zadd(prio_key, {f"stale:0:0:{low.message_id}": 0.0})
+    # 3. Orphan priority index on acked message
+    await broker._redis.zadd(prio_key, {f"b:0:0:{done.message_id}": 0.0})
+
+    report = await broker.check_consistency("jobs")
+    issues = {(i.name, i.message_id) for i in report.issues}
+    assert ("missing_priority_index", high.message_id) in issues
+    assert ("stale_priority_index", low.message_id) in issues
+    assert ("orphan_priority_index", done.message_id) in issues
+
+    await broker.repair_consistency("jobs", dry_run=False)
+    assert (await broker.check_consistency("jobs")).consistent
+
+    # Priority ordering works normally after repair.
+    consumer2 = broker.consumer(
+        "jobs", options=ConsumerOptions(lease_seconds=10.0, poll_interval=0.005)
+    )
+    c1 = await asyncio.wait_for(consumer2.__anext__(), timeout=2.0)
+    c2 = await asyncio.wait_for(consumer2.__anext__(), timeout=2.0)
+    assert (c1.message.id, c2.message.id) == (high.message_id, low.message_id)
+    await c1.ack()
+    await c2.ack()
+    await consumer2.close()
+
+
+@pytest.mark.asyncio
+async def test_redis_priority_delete_queue_and_keyspace_migration(
+    broker: RedisBroker,
+) -> None:
+    low = await broker.submit(queue="jobs", payload={"tag": "low"}, priority=-4)
+    high = await broker.submit(queue="jobs", payload={"tag": "high"}, priority=14)
+    report = await broker.migrate_keyspace(dry_run=False, target_version="3")
+    assert report.migrated and not report.conflicts
+
+    cluster_broker = RedisBroker(
+        broker._redis,
+        namespace=broker._namespace,
+        cluster_mode=True,
+    )
+    try:
+        assert (await cluster_broker.check_consistency("jobs")).consistent
+        assert (
+            await broker._redis.zcard(cluster_broker._queue_key("jobs", "priority"))
+            == 2
+        )
+        consumer = cluster_broker.consumer(
+            "jobs", options=ConsumerOptions(lease_seconds=10.0, poll_interval=0.005)
+        )
+        first = await asyncio.wait_for(consumer.__anext__(), timeout=2.0)
+        second = await asyncio.wait_for(consumer.__anext__(), timeout=2.0)
+        assert (first.message.id, second.message.id) == (high.message_id, low.message_id)
+        await first.ack()
+        await second.ack()
+        await consumer.close()
+
+        await cluster_broker.submit(queue="jobs", payload={"tag": "drop"}, priority=3)
+        prio_key = cluster_broker._queue_key("jobs", "priority")
+        assert await broker._redis.exists(prio_key)
+        await cluster_broker.admin.delete_queue("jobs")
+        assert not await broker._redis.exists(prio_key)
+    finally:
+        await cluster_broker.close()
+        leftover = [
+            key
+            async for key in broker._redis.scan_iter(
+                match=f"{{{broker._namespace}:queue:*}}:*"
+            )
+        ]
+        if leftover:
+            await broker._redis.unlink(*leftover)
+
+
+@pytest.mark.asyncio
+async def test_redis_rate_limit_keyspace_migration_and_delete_queue_cleanup(
+    broker: RedisBroker,
+) -> None:
+    rl_broker = RedisBroker(
+        broker._redis,
+        namespace=broker._namespace,
+        pending_recovery_seconds=0.0,
+        queues={"jobs": QueueConfig(rate_limit=RateLimitConfig(rate_per_second=0.5, burst=1))},
+    )
+    try:
+        await rl_broker.submit(queue="jobs", payload={"n": 1}, rate_limit_key="tenant")
+        d1 = await asyncio.wait_for(rl_broker.consumer("jobs").__anext__(), timeout=2.0)
+        await d1.ack()
+        v2_rl_key = rl_broker._queue_key("jobs", "ratelimit")
+        assert await broker._redis.hlen(v2_rl_key) == 1
+
+        report = await rl_broker.migrate_keyspace(dry_run=False, target_version="3")
+        assert v2_rl_key in report.migrated_keys and not report.conflicts
+
+        cluster_rl = RedisBroker(
+            broker._redis,
+            namespace=broker._namespace,
+            cluster_mode=True,
+            pending_recovery_seconds=0.0,
+            queues={
+                "jobs": QueueConfig(rate_limit=RateLimitConfig(rate_per_second=0.5, burst=1))
+            },
+        )
+        try:
+            v3_rl_key = cluster_rl._queue_key("jobs", "ratelimit")
+            assert await broker._redis.hlen(v3_rl_key) == 1
+            assert not await broker._redis.exists(v2_rl_key)
+            # Preserved bucket prevents immediate claim on same key after migration.
+            await cluster_rl.submit(queue="jobs", payload={"n": 2}, rate_limit_key="tenant")
+            assert await cluster_rl._claim("jobs", "c1", 10.0) is None
+            await cluster_rl.admin.delete_queue("jobs")
+            assert not await broker._redis.exists(v3_rl_key)
+        finally:
+            await cluster_rl.close()
+    finally:
+        await rl_broker.close()
+        leftover = [
+            key
+            async for key in broker._redis.scan_iter(
+                match=f"{{{broker._namespace}:queue:*}}:*"
+            )
+        ]
+        if leftover:
+            await broker._redis.unlink(*leftover)

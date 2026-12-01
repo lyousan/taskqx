@@ -1,5 +1,8 @@
 """Taskqx：独立、可嵌入、异步优先的任务消息框架。"""
 
+from importlib import import_module
+from typing import TYPE_CHECKING, Any
+
 from .broker import (
     RedisBroker,
     RedisStringDedupSubmissionStore,
@@ -8,7 +11,7 @@ from .broker import (
     SQLiteSubmissionStore,
 )
 from .capabilities import BackendCapabilities, DedupGuarantee, SubmissionCapabilities
-from .config import AutoCleanupConfig, QueueConfig
+from .config import AutoCleanupConfig, QueueConfig, RateLimitConfig
 from .consistency import (
     ConsistencyIssue,
     ConsistencyReport,
@@ -17,8 +20,10 @@ from .consistency import (
 )
 from .errors import (
     BrokerClosedError,
+    HandlerTimeoutError,
     LeaseLostError,
     PayloadDecodingError,
+    QueueFullError,
     RejectMessage,
     RetryableError,
     SerializerUnavailableError,
@@ -27,6 +32,13 @@ from .errors import (
     ValidationError,
 )
 from .health import HealthCheck, HealthReport
+from .middleware import (
+    AroundHandleInterceptor,
+    HandleContext,
+    HandleNext,
+    Middleware,
+    SubmitInterceptor,
+)
 from .observability import (
     BrokerEvent,
     EventSink,
@@ -40,7 +52,9 @@ from .retry import ExponentialBackoff, FixedBackoff, ImmediateBackoff, RetryPoli
 from .scheduler import BackendScheduler
 from .serialization import JsonSerializer, Serializer, SerializerRegistry
 from .types import (
+    AdminBatchResult,
     BatchSubmitItemResult,
+    CancelResult,
     ConsumerOptions,
     DeadLetter,
     ExpiredMessage,
@@ -55,15 +69,28 @@ from .types import (
     SubmitResult,
     TaskMessage,
 )
-from .worker import TaskWorker
+from .worker import QueueSchedulingPolicy, QueueSpec, QueueTarget, TaskWorker
+
+if TYPE_CHECKING:
+    from .integrations.otel import OpenTelemetryMetricsSink, OpenTelemetryMiddleware
+    from .integrations.prometheus import PrometheusMetricsSink
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "PrometheusMetricsSink": (".integrations.prometheus", "PrometheusMetricsSink"),
+    "OpenTelemetryMiddleware": (".integrations.otel", "OpenTelemetryMiddleware"),
+    "OpenTelemetryMetricsSink": (".integrations.otel", "OpenTelemetryMetricsSink"),
+}
 
 __all__ = [
+    "AdminBatchResult",
+    "AroundHandleInterceptor",
     "AutoCleanupConfig",
     "BackendCapabilities",
     "BackendScheduler",
     "BatchSubmitItemResult",
     "BrokerClosedError",
     "BrokerEvent",
+    "CancelResult",
     "ConsistencyIssue",
     "ConsistencyReport",
     "ConsumerOptions",
@@ -75,6 +102,9 @@ __all__ = [
     "FinishOutcome",
     "FixedBackoff",
     "GaugeMetricsSink",
+    "HandleContext",
+    "HandleNext",
+    "HandlerTimeoutError",
     "HealthCheck",
     "HealthReport",
     "ImmediateBackoff",
@@ -85,11 +115,20 @@ __all__ = [
     "MessageStatus",
     "MessageSummary",
     "MetricsSink",
+    "Middleware",
+    "OpenTelemetryMetricsSink",
+    "OpenTelemetryMiddleware",
     "Page",
     "PayloadDecodingError",
     "PayloadSchema",
+    "PrometheusMetricsSink",
     "QueueConfig",
+    "QueueFullError",
+    "QueueSchedulingPolicy",
+    "QueueSpec",
     "QueueStats",
+    "QueueTarget",
+    "RateLimitConfig",
     "RedisBroker",
     "RedisStringDedupSubmissionStore",
     "RedisSubmissionStore",
@@ -105,6 +144,7 @@ __all__ = [
     "SubmissionCapabilities",
     "SubmissionStore",
     "SubmitDecision",
+    "SubmitInterceptor",
     "SubmitRequest",
     "SubmitResult",
     "TaskBroker",
@@ -117,3 +157,14 @@ __all__ = [
     "UnsupportedCapabilityError",
     "ValidationError",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    target = _LAZY_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = target
+    module = import_module(module_name, __name__)
+    value = getattr(module, attr_name)
+    globals()[name] = value
+    return value

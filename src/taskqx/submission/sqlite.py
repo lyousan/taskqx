@@ -10,9 +10,11 @@ import aiosqlite
 
 from ..broker._time import datetime_from_timestamp as _datetime
 from ..broker._time import timestamp as _timestamp
+from ..broker.sqlite_migrations import sqlite_transaction
 from ..capabilities import DedupGuarantee, SubmissionCapabilities
+from ..errors import QueueFullError
 from ..types import MessageStatus, SubmitDecision, SubmitResult
-from .base import PreparedSubmission
+from .base import PreparedSubmission, resolve_max_queue_size
 
 
 class SQLiteSubmissionBackend(Protocol):
@@ -70,17 +72,11 @@ class SQLiteSubmissionStore:
         results: list[SubmitResult] = []
         async with broker._lock:
             assert broker._connection is not None
-            cursor = await broker._connection.cursor()
-            try:
-                await cursor.execute("BEGIN IMMEDIATE")
+            async with sqlite_transaction(broker._connection) as cursor:
                 for submission in submissions:
                     results.append(
                         await self._submit_in_transaction(cursor, submission)
                     )
-                await cursor.execute("COMMIT")
-            except Exception:
-                await cursor.execute("ROLLBACK")
-                raise
         return results
 
     async def _submit_in_transaction(
@@ -110,6 +106,31 @@ class SQLiteSubmissionStore:
                     existing["message_id"],
                     dedup_expires_at=_datetime(existing["expires_at"]),
                 )
+        max_queue_size = resolve_max_queue_size(broker, submission)
+        if max_queue_size is not None and submission.status in (
+            MessageStatus.READY.value,
+            MessageStatus.DELAYED.value,
+        ):
+            backlog_row = await (
+                await cursor.execute(
+                    "SELECT COUNT(*) FROM messages WHERE queue=? AND status IN (?, ?)",
+                    (
+                        submission.queue,
+                        MessageStatus.READY.value,
+                        MessageStatus.DELAYED.value,
+                    ),
+                )
+            ).fetchone()
+            assert backlog_row is not None
+            if int(backlog_row[0]) >= max_queue_size:
+                raise QueueFullError(
+                    f"queue {submission.queue!r} 活跃积压已达到 max_queue_size={max_queue_size}"
+                )
+        if submission.dedup_key is not None:
+            assert (
+                submission.dedup_scope is not None
+                and submission.dedup_ttl_ms is not None
+            )
             await cursor.execute(
                 "INSERT INTO dedup_records VALUES (?, ?, ?, ?)",
                 (
@@ -122,8 +143,8 @@ class SQLiteSubmissionStore:
         await cursor.execute(
             """
             INSERT INTO messages (id, queue, envelope, serializer_name, serializer_version, status, attempt,
-                max_attempts, created_at, available_at, expires_at, workflow_id, parent_id)
-            VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)
+                max_attempts, created_at, available_at, expires_at, workflow_id, parent_id, priority, rate_limit_key)
+            VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 submission.message_id,
@@ -142,6 +163,8 @@ class SQLiteSubmissionStore:
                 else None,
                 submission.workflow_id,
                 submission.parent_id,
+                submission.priority,
+                submission.rate_limit_key,
             ),
         )
         await broker._counter(cursor, submission.queue, "submitted_total")

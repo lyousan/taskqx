@@ -14,6 +14,7 @@ from ..errors import ValidationError
 from ..observability import event, metric
 from ..types import MessageStatus
 from ._time import timestamp as _timestamp
+from .sqlite_migrations import sqlite_transaction
 
 if TYPE_CHECKING:
     from .sqlite import SQLiteBroker
@@ -42,6 +43,26 @@ class SQLiteMaintenance:
     def __init__(self, broker: SQLiteBroker) -> None:
         self._broker = broker
         self._last_inline_cleanup: dict[str, float] = {}
+        self._last_inline_maintenance: dict[str, float] = {}
+
+    def should_run_inline_maintenance(self, queue: str | None) -> bool:
+        """Return True when inline claim-path maintenance is enabled and due for ``queue``."""
+        if queue is None:
+            return True
+        if not self._broker._inline_maintenance_enabled(queue):
+            return False
+        interval = self._broker._inline_maintenance_interval_seconds(queue)
+        if interval <= 0:
+            return True
+        last_run = self._last_inline_maintenance.get(queue)
+        if last_run is None:
+            return True
+        return (time.monotonic() - last_run) >= interval
+
+    def mark_inline_maintenance_ran(self, queue: str | None) -> None:
+        """Record completion timestamp for per-queue inline maintenance throttling."""
+        if queue is not None:
+            self._last_inline_maintenance[queue] = time.monotonic()
 
     def should_run_inline_cleanup(self, queue: str | None) -> bool:
         """Throttle inline claim-path cleanup using monotonic interval."""
@@ -58,22 +79,23 @@ class SQLiteMaintenance:
         self._last_inline_cleanup[queue] = now_mono
         return True
 
-    async def run(self, queue: str | None = None) -> int:
+    async def run(
+        self, queue: str | None = None, *, batch_size: int | None = None
+    ) -> int:
+        if batch_size is not None and (
+            isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size <= 0
+        ):
+            raise ValidationError("batch_size 必须为正整数")
         broker = self._broker
         broker._ensure_open()
         await broker.start()
         async with broker._lock:
             assert broker._connection is not None
-            cursor = await broker._connection.cursor()
-            await cursor.execute("BEGIN IMMEDIATE")
-            try:
+            async with sqlite_transaction(broker._connection) as cursor:
                 count, events, cleaned_counts = await self.maintain_detail(
-                    cursor, broker._now(), queue
+                    cursor, broker._now(), queue, batch_size=batch_size
                 )
-                await cursor.execute("COMMIT")
-            except Exception:
-                await cursor.execute("ROLLBACK")
-                raise
+        self.mark_inline_maintenance_ran(queue)
         await broker._emit_maintenance_events(events)
         for item_queue, cleaned in cleaned_counts.items():
             if cleaned > 0:
@@ -95,16 +117,10 @@ class SQLiteMaintenance:
         await broker.start()
         async with broker._lock:
             assert broker._connection is not None
-            cursor = await broker._connection.cursor()
-            await cursor.execute("BEGIN IMMEDIATE")
-            try:
+            async with sqlite_transaction(broker._connection) as cursor:
                 counts = await self.cleanup_due(
                     cursor, broker._now(), queue, limit=limit
                 )
-                await cursor.execute("COMMIT")
-            except Exception:
-                await cursor.execute("ROLLBACK")
-                raise
         total = 0
         for item_queue, cleaned in counts.items():
             total += cleaned
@@ -263,22 +279,28 @@ class SQLiteMaintenance:
         queue: str | None = None,
         *,
         inline: bool = False,
+        batch_size: int | None = None,
     ) -> tuple[int, list[MaintenanceEvent], dict[str, int]]:
         """Apply due, expiry, lease-reclaim, auto-cleanup and ACK-tombstone pruning."""
         broker = self._broker
         predicate, params = ("", []) if queue is None else (" AND queue=?", [queue])
+        limit_sql, limit_params = (
+            ("", []) if batch_size is None else (" LIMIT ?", [batch_size])
+        )
         events: list[MaintenanceEvent] = []
         expired = tuple(
             await (
                 await cursor.execute(
                     "SELECT * FROM messages WHERE status IN (?, ?, ?) AND expires_at IS NOT NULL AND expires_at<=?"
-                    + predicate,
+                    + predicate
+                    + limit_sql,
                     [
                         MessageStatus.READY.value,
                         MessageStatus.DELAYED.value,
                         MessageStatus.LEASED.value,
                         _timestamp(now),
                         *params,
+                        *limit_params,
                     ],
                 )
             ).fetchall()
@@ -300,8 +322,9 @@ class SQLiteMaintenance:
             await (
                 await cursor.execute(
                     "SELECT * FROM messages WHERE status=? AND available_at IS NOT NULL AND available_at<=?"
-                    + predicate,
-                    [MessageStatus.DELAYED.value, _timestamp(now), *params],
+                    + predicate
+                    + limit_sql,
+                    [MessageStatus.DELAYED.value, _timestamp(now), *params, *limit_params],
                 )
             ).fetchall()
         )
@@ -314,8 +337,10 @@ class SQLiteMaintenance:
         leases = tuple(
             await (
                 await cursor.execute(
-                    "SELECT * FROM messages WHERE status=? AND lease_until<=?" + predicate,
-                    [MessageStatus.LEASED.value, _timestamp(now), *params],
+                    "SELECT * FROM messages WHERE status=? AND lease_until<=?"
+                    + predicate
+                    + limit_sql,
+                    [MessageStatus.LEASED.value, _timestamp(now), *params, *limit_params],
                 )
             ).fetchall()
         )

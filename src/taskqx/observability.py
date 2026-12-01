@@ -3,14 +3,90 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Protocol
+from typing import Any, Final, Protocol
 
+from .errors import ValidationError
 from .middleware import Middleware
 from .types import TaskMessage, utc_now
 
 logger = logging.getLogger(__name__)
+_GAUGE_METRICS = frozenset(
+    {"queue_ready", "queue_leased", "queue_delayed", "worker_in_flight"}
+)
+ALLOWED_METRIC_LABELS: Final[tuple[str, ...]] = (
+    "backend",
+    "namespace",
+    "queue",
+    "status",
+    "error_type",
+)
+_ALLOWED_METRIC_LABEL_SET: Final[frozenset[str]] = frozenset(ALLOWED_METRIC_LABELS)
+
+
+def validate_metric_label_names(label_names: Iterable[str]) -> tuple[str, ...]:
+    """Validate a custom label-name tuple against the low-cardinality allowlist."""
+
+    if isinstance(label_names, (str, bytes)):
+        raise ValidationError("label_names 必须是标签名称序列")
+    names = tuple(label_names)
+    if len(set(names)) != len(names):
+        raise ValidationError("label_names 不能包含重复标签")
+    for name in names:
+        if not isinstance(name, str) or name not in _ALLOWED_METRIC_LABEL_SET:
+            raise ValidationError(
+                f"不允许高基数或未授权的指标标签 {name!r}；仅允许 {ALLOWED_METRIC_LABELS}"
+            )
+    return names
+
+
+def validate_default_metric_labels(
+    labels: Mapping[str, str] | None,
+    *,
+    allowed: Iterable[str] = ALLOWED_METRIC_LABELS,
+) -> dict[str, str]:
+    """Validate default low-cardinality labels at adapter construction time."""
+
+    if labels is None:
+        return {}
+    if not isinstance(labels, Mapping):
+        raise ValidationError("default_labels 必须是 Mapping")
+    allowed_set = frozenset(allowed)
+    clean: dict[str, str] = {}
+    for key, val in labels.items():
+        if not isinstance(key, str) or key not in _ALLOWED_METRIC_LABEL_SET:
+            raise ValidationError(
+                f"不允许高基数或未授权的指标标签 {key!r}；仅允许 {ALLOWED_METRIC_LABELS}"
+            )
+        if key not in allowed_set:
+            raise ValidationError(f"default_labels 中的标签 {key!r} 未包含在 label_names 中")
+        if not isinstance(val, str):
+            raise ValidationError(f"指标标签 {key!r} 的值必须为字符串")
+        clean[key] = val
+    return clean
+
+
+def filter_metric_labels(
+    defaults: Mapping[str, str],
+    labels: Mapping[str, str],
+    *,
+    allowed: frozenset[str] = _ALLOWED_METRIC_LABEL_SET,
+    strict: bool = False,
+) -> dict[str, str]:
+    """Keep only allowlisted low-cardinality labels for external metric sinks."""
+
+    result = dict(defaults)
+    for key, val in labels.items():
+        if key not in allowed:
+            if strict:
+                raise ValidationError(
+                    f"不允许高基数或未授权的指标标签 {key!r}；仅允许 {ALLOWED_METRIC_LABELS}"
+                )
+            continue
+        result[key] = str(val)
+    return result
 
 
 class EventSink(Protocol):
@@ -77,6 +153,16 @@ class BrokerEvent:
         return self.name
 
 
+def queue_wait_seconds(claimed_at: datetime, message: TaskMessage) -> float:
+    """Compute non-negative queue wait seconds from readiness to claim."""
+    ready_at = (
+        message.available_at
+        if message.available_at is not None and message.available_at > message.created_at
+        else message.created_at
+    )
+    return max(0.0, float((claimed_at - ready_at).total_seconds()))
+
+
 async def metric(
     metrics: MetricsSink | None, name: str, value: float = 1, **labels: str
 ) -> None:
@@ -84,9 +170,9 @@ async def metric(
         return
     try:
         gauge = getattr(metrics, "gauge", None)
-        if name in {"queue_ready", "queue_leased", "queue_delayed"} and callable(gauge):
+        if name in _GAUGE_METRICS and callable(gauge):
             await gauge(name, value, **labels)
-        elif isinstance(value, int):
+        elif isinstance(value, int) and not isinstance(value, bool):
             await metrics.increment(name, value, **labels)
         else:
             await metrics.observe(name, value, **labels)
@@ -133,10 +219,43 @@ async def event(
         serializer_name=serializer_name,
         serializer_version=serializer_version,
     )
+    await _publish_event(middleware, item, event_sink=event_sink)
+
+
+async def queue_event(
+    middleware: Middleware,
+    name: str,
+    queue: str,
+    *,
+    status: str | None = None,
+    reason: str | None = None,
+    backend: str | None = None,
+    event_sink: EventSink | None = None,
+) -> None:
+    """Publish a queue-level lifecycle event to Middleware and EventSink."""
+
+    item = TaskqxEvent(
+        event_name=name,
+        timestamp=utc_now(),
+        queue=queue,
+        message_id="",
+        status=status,
+        reason=reason,
+        backend=backend,
+    )
+    await _publish_event(middleware, item, event_sink=event_sink)
+
+
+async def _publish_event(
+    middleware: Middleware,
+    item: TaskqxEvent,
+    *,
+    event_sink: EventSink | None = None,
+) -> None:
     await middleware.emit(
         "event",
         BrokerEvent(
-            name,
+            item.event_name,
             item.timestamp,
             item.queue,
             item.message_id,
@@ -155,4 +274,6 @@ async def event(
         try:
             await event_sink.emit(item)
         except Exception:
-            logger.exception("taskqx event sink failed", extra={"event": name})
+            logger.exception(
+                "taskqx event sink failed", extra={"event": item.event_name}
+            )
