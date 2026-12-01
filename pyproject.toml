@@ -1,6 +1,6 @@
 [project]
 name = "taskqx"
-version = "0.7.2"
+version = "0.8.0"
 description = "异步优先的可靠任务消息框架"
 readme = "README.md"
 license = {file = "LICENSE"}

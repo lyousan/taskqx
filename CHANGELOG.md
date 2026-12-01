@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.8.0
+
+- **运行时韧性与 Redis 高可用 / 热路径优化**：
+  - `TaskWorker` 新增瞬态故障指数退避重连、`LeaseLostError` 与终结异常隔离、`handler_timeout`（`HandlerTimeoutError`）及 `shutdown_timeout` / `handle_signals` 优雅停机。
+  - Redis 全面升级 `EVALSHA` + `NOSCRIPT` 自动重载、有界分页批量维护、`health_check()` 有界诊断、Consumer Group 缓存与 `NOGROUP` 自愈、多并发槽共享队列级阻塞读取与可节流/可关闭内联维护。
+  - 新增 `RedisBroker.from_sentinel(...)` 与 `cluster_mode=True` 同槽 `{<ns>:queue:<queue>}` keyspace v3 及干跑/断点续传迁移工具。
+- **队列治理、调度原语与运维闭环**：
+  - 新增持久化 `pause_queue` / `resume_queue` / `is_queue_paused` 与提交背压 `max_queue_size`（`QueueFullError` 及 `queue_full_total` 指标）。
+  - 新增持久化 `cancel_message()` 与 `MessageStatus.CANCELLED`（`CancelResult`、`AutoCleanupConfig.cancelled_ttl`）。
+  - 新增队列级/按 `rate_limit_key` 分布式令牌桶限流（`RateLimitConfig`）与 `max_concurrency` 原子并发上限（无损重调度、不消耗 `attempt`）。
+  - 新增 SQLite v4 / Redis 优先级队列（`priority: int = 0`、`BackendCapabilities.priority = True`）与单 Worker 多队列调度（`strict_priority` / `weighted` Stride）。
+  - 修复 `delete_dead_letter` / `delete_expired` 主记录与索引残留一致性缺陷，补齐有界批量 Admin API（`AdminBatchResult`）与完整非交互 CLI 子命令。
+- **可拦截中间件与开箱即用可观测生态**：
+  - 新增提交拦截器（限改 `metadata`）与洋葱模型 `around_handle` 拦截器；上报 `queue_wait_duration`、`worker_in_flight` 及 `BackendScheduler` 持久化心跳与健康探针。
+  - 新增零基础依赖负担的可选 extra `taskqx[prometheus]`（`PrometheusMetricsSink`）与 `taskqx[otel]`（`OpenTelemetryMiddleware` / `OpenTelemetryMetricsSink`）。
+
 ## 0.7.2
 
 - 新增终态消息自动清理能力（[`AutoCleanupConfig`](src/taskqx/config.py) 默认开启）：
