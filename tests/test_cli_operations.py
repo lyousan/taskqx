@@ -878,7 +878,20 @@ def test_cli_scheduler_run_handles_sigterm_and_eq_dlq_purge_guards(
         text=True,
     )
     try:
-        time.sleep(0.15)
+        import sqlite3 as _sqlite3
+
+        deadline = time.monotonic() + 5.0
+        heartbeat_seen = False
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                break
+            with _sqlite3.connect(database) as conn:
+                row = conn.execute("SELECT COUNT(*) FROM scheduler_heartbeats").fetchone()
+            if row is not None and int(row[0]) > 0:
+                heartbeat_seen = True
+                break
+            time.sleep(0.02)
+        assert heartbeat_seen, "scheduler subprocess did not emit heartbeat before SIGTERM"
         proc.terminate()
         stdout, stderr = proc.communicate(timeout=5)
     except Exception:

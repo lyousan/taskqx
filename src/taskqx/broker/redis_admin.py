@@ -715,18 +715,14 @@ class RedisAdmin:
                 _as_text(raw_key).rsplit(":", 1)[-1]
                 async for raw_key in self._broker._redis.scan_iter(match=pattern)
             }
-        cursor: Any = 0
+        cursor = 0
         message_ids: set[str] = set()
         while True:
-            cursor, batch = await scan(cursor=cursor, match=pattern, count=chunk_size)
+            cursor, batch = await self._broker._scan_queue_page(
+                queue, cursor=cursor, match=pattern, count=chunk_size
+            )
             for raw_key in batch:
                 message_ids.add(_as_text(raw_key).rsplit(":", 1)[-1])
-            if isinstance(cursor, Mapping):
-                # RedisCluster.scan returns {node: int_cursor}; delegate full walk to scan_iter.
-                if any(val != 0 for val in cursor.values()):
-                    async for raw_key in self._broker._redis.scan_iter(match=pattern):
-                        message_ids.add(_as_text(raw_key).rsplit(":", 1)[-1])
-                break
             if cursor == 0:
                 break
         return message_ids

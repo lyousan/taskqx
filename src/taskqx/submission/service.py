@@ -6,8 +6,9 @@ import inspect
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, Protocol
 
-from ..errors import UnsupportedCapabilityError, ValidationError
+from ..errors import QueueFullError, UnsupportedCapabilityError, ValidationError
 from ..middleware import Middleware
+from ..observability import metric
 from ..types import BatchSubmitItemResult, SubmitRequest, SubmitResult, TaskMessage
 from .base import PreparedSubmission
 
@@ -56,9 +57,18 @@ class SubmissionService:
 
         prepared, message = await self._prepare_request(request)
         await self._owner.middleware.emit("before_submit", message)
-        result = await self._owner._submission_store_for(prepared.queue).submit(
-            prepared
-        )
+        try:
+            result = await self._owner._submission_store_for(prepared.queue).submit(
+                prepared
+            )
+        except QueueFullError:
+            await metric(
+                getattr(self._owner, "metrics", None),
+                "queue_full_total",
+                1,
+                queue=prepared.queue,
+            )
+            raise
         await self._owner._record_submitted(prepared, message, result)
         return result
 
@@ -83,6 +93,9 @@ class SubmissionService:
     async def submit_many(
         self, messages: list[SubmitRequest], *, atomic: bool
     ) -> list[SubmitResult] | list[BatchSubmitItemResult]:
+        ensure_open = getattr(self._owner, "_ensure_open", None)
+        if callable(ensure_open):
+            ensure_open()
         if not atomic:
             results: list[BatchSubmitItemResult] = []
             for index, request in enumerate(messages):
@@ -94,9 +107,6 @@ class SubmissionService:
                     results.append(BatchSubmitItemResult(index=index, result=result))
             return results
 
-        ensure_open = getattr(self._owner, "_ensure_open", None)
-        if callable(ensure_open):
-            ensure_open()
         for request in messages:
             await self._validate_request(request)
 
@@ -139,9 +149,18 @@ class SubmissionService:
         atomic_results: list[SubmitResult] = []
         if prepared_messages:
             assert store is not None
-            atomic_results = await store.submit_many(
-                [prepared for prepared, _ in prepared_messages]
-            )
+            try:
+                atomic_results = await store.submit_many(
+                    [prepared for prepared, _ in prepared_messages]
+                )
+            except QueueFullError:
+                await metric(
+                    getattr(self._owner, "metrics", None),
+                    "queue_full_total",
+                    1,
+                    queue=prepared_messages[0][0].queue,
+                )
+                raise
         for result, (prepared, message) in zip(
             atomic_results, prepared_messages, strict=True
         ):

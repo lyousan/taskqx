@@ -345,6 +345,7 @@ async def _migrate_to_v3(
     message_actions: list[tuple[str, str, str, str, dict[str, str], bool]] = []
     for source_key, queue, message_id, fields in message_items:
         target_key = _target_message_key(ns, queue, message_id, version="3")
+        from_planned = target_key in planned_messages
         existing = planned_messages.get(target_key)
         if existing is None:
             existing = _normalize_hash(await redis.hgetall(target_key))
@@ -354,7 +355,8 @@ async def _migrate_to_v3(
                     ConsistencyIssue("message_key_conflict", message_id, queue)
                 )
                 continue
-            resumed.append(message_id)
+            if not from_planned:
+                resumed.append(message_id)
             resumed_keys.append(source_key)
             message_actions.append(
                 (source_key, target_key, queue, message_id, fields, True)

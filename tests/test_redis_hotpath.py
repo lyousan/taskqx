@@ -1171,3 +1171,93 @@ async def test_redis_multi_queue_worker_shares_readers_wakes_on_submit_and_close
         finally:
             await cleanup.aclose()
         await closing_broker.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.redis
+async def test_redis_claim_skips_cancelled_stream_entry_without_returning_none() -> None:
+    from redis.asyncio import Redis
+
+    namespace = f"taskqx-skip-stale-{uuid4()}"
+    client = Redis.from_url("redis://127.0.0.1:6379/2", decode_responses=True)
+    broker = RedisBroker(client, namespace=namespace, pending_recovery_seconds=0.0)
+    await broker.start()
+    try:
+        first = await broker.submit(queue="jobs", payload={"seq": 1})
+        second = await broker.submit(queue="jobs", payload={"seq": 2})
+        cancelled = await broker.cancel_message(first.message_id)
+        assert cancelled.cancelled is True
+
+        # Leave a stale stream entry for the cancelled message ahead of seq=2.
+        await client.xadd(
+            broker._queue_key("jobs", "stream"),
+            {"message_id": first.message_id},
+        )
+        delivery = await broker._claim("jobs", "c-skip", 5.0)
+        assert delivery is not None
+        assert delivery.message.id == second.message_id
+        assert await delivery.ack() is FinishOutcome.ACKED
+    finally:
+        await broker.close()
+        keys = [key async for key in client.scan_iter(match=f"{namespace}:*")]
+        if keys:
+            await client.unlink(*keys)
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.redis
+async def test_multi_queue_worker_paused_buffered_queue_does_not_busy_spin() -> None:
+    from redis.asyncio import Redis
+
+    namespace = f"taskqx-mq-paused-nospin-{uuid4()}"
+    raw = Redis.from_url("redis://127.0.0.1:6379/2", decode_responses=True)
+    proxy = _CommandCountingProxy(raw)
+    broker = RedisBroker(
+        proxy,
+        namespace=namespace,
+        pending_recovery_seconds=0.0,
+        inline_maintenance=False,
+        blocking_read_timeout=timedelta(seconds=2),
+    )
+    await broker.start()
+    try:
+        # Buffer entries in q_paused, pause it, and verify sibling q_active still runs without spinning.
+        await broker.submit(queue="q_paused", payload={"n": 1})
+        await broker.submit(queue="q_paused", payload={"n": 2})
+        await broker.pause_queue("q_paused")
+
+        active_done = asyncio.Event()
+        seen: list[str] = []
+
+        async def handler(msg: TaskMessage) -> None:
+            seen.append(msg.queue)
+            if msg.queue == "q_active":
+                active_done.set()
+
+        worker = broker.worker(
+            ["q_paused", "q_active"],
+            handler,
+            concurrency=1,
+            options=ConsumerOptions(poll_interval=0.05),
+        )
+        await worker.start()
+        try:
+            await asyncio.sleep(0.05)
+            before_idle = proxy.total_commands
+            await asyncio.sleep(0.15)
+            idle_cmds = proxy.total_commands - before_idle
+            # With poll_interval=0.05 over 0.15s, should be a handful of checks, never hundreds/thousands.
+            assert idle_cmds < 40, f"suspected busy-spin: {idle_cmds} commands in 150ms"
+
+            await broker.submit(queue="q_active", payload={"ok": True})
+            await asyncio.wait_for(active_done.wait(), timeout=1.0)
+            assert seen == ["q_active"]
+        finally:
+            await worker.close()
+    finally:
+        await broker.close()
+        keys = [key async for key in raw.scan_iter(match=f"{namespace}:*")]
+        if keys:
+            await raw.unlink(*keys)
+        await raw.aclose()

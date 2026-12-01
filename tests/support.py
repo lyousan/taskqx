@@ -6,6 +6,8 @@ import json
 from collections.abc import Iterable, Mapping
 from typing import Any
 
+from typing_extensions import Self
+
 from taskqx.broker.redis_calls import redis_cluster_slot
 
 
@@ -65,8 +67,51 @@ class CrossSlotEnforcingProxy:
         self._assert_single_slot("DEL", keys)
         return await self._client.delete(*keys)
 
+    def pipeline(self, transaction: bool = True, shard_hint: Any = None) -> Any:
+        raw_pipe = self._client.pipeline(transaction=transaction, shard_hint=shard_hint)
+        return _CrossSlotEnforcingPipeline(raw_pipe, transaction=transaction)
+
     def __getattr__(self, name: str) -> Any:
         return getattr(self._client, name)
+
+
+class _CrossSlotEnforcingPipeline:
+    """Pipeline wrapper enforcing single-slot keys for transactional pipelines."""
+
+    def __init__(self, pipe: Any, *, transaction: bool) -> None:
+        self._pipe = pipe
+        self._transaction = transaction
+        self._keys: list[Any] = []
+
+    async def __aenter__(self) -> Self:
+        await self._pipe.__aenter__()
+        return self
+
+    async def __aexit__(
+        self, exc_type: object, exc: object, tb: object
+    ) -> Any:
+        return await self._pipe.__aexit__(exc_type, exc, tb)
+
+    async def execute(self, *args: Any, **kwargs: Any) -> Any:
+        if self._transaction and len(self._keys) > 1:
+            CrossSlotEnforcingProxy._assert_single_slot(
+                "PIPELINE", tuple(self._keys)
+            )
+        self._keys.clear()
+        return await self._pipe.execute(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        target = getattr(self._pipe, name)
+        if not callable(target):
+            return target
+
+        def wrapped(*args: Any, **kwargs: Any) -> Any:
+            if args and isinstance(args[0], (str, bytes)):
+                self._keys.append(args[0])
+            result = target(*args, **kwargs)
+            return self if result is self._pipe else result
+
+        return wrapped
 
 
 async def cleanup_redis_namespaces(

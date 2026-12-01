@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 
@@ -1060,3 +1061,45 @@ async def test_sqlite_cancelled_claim_rolls_back_cleanly_without_transaction_lea
         }
         assert await first_delivery.ack() is FinishOutcome.ACKED
         assert await second_delivery.ack() is FinishOutcome.ACKED
+
+
+@pytest.mark.asyncio
+async def test_sqlite_maintain_batch_size_and_delayed_index(tmp_path: Path) -> None:
+    from datetime import datetime, timezone
+
+    import aiosqlite
+
+    db_path = tmp_path / "maintain-batch.db"
+    now = datetime(2026, 5, 1, 0, 0, tzinfo=timezone.utc)
+
+    def clock() -> datetime:
+        return now
+
+    async with SQLiteBroker(db_path, clock=clock) as broker:
+        for i in range(5):
+            await broker.submit(
+                queue="jobs",
+                payload={"i": i},
+                delay=timedelta(seconds=5),
+            )
+        now = now + timedelta(seconds=10)
+        assert await broker.maintain("jobs", batch_size=2) == 2
+        assert (await broker.observe_queue("jobs")).ready == 2
+        assert (await broker.observe_queue("jobs")).delayed == 3
+        assert await broker.maintain("jobs", batch_size=10) == 3
+        assert (await broker.observe_queue("jobs")).ready == 5
+        assert (await broker.observe_queue("jobs")).delayed == 0
+
+        with pytest.raises(ValidationError):
+            await broker.maintain("jobs", batch_size=0)
+
+    async with aiosqlite.connect(db_path) as conn:
+        indexes = {
+            row[0]
+            for row in await (
+                await conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='messages'"
+                )
+            ).fetchall()
+        }
+    assert "idx_messages_delayed" in indexes

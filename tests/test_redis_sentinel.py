@@ -123,6 +123,8 @@ class _TcpForwardProxy:
         self.accepting = True
         self.readonly_after_commands: int | None = None
         self.commands_seen = 0
+        self.readonly_injected = 0
+        self.readonly_event = asyncio.Event()
         self._server: asyncio.AbstractServer | None = None
         self._active_writers: set[asyncio.StreamWriter] = set()
         self.port = 0
@@ -171,6 +173,8 @@ class _TcpForwardProxy:
                     if self.readonly_after_commands is not None and data.startswith(b"*"):
                         self.commands_seen += 1
                         if self.commands_seen > self.readonly_after_commands:
+                            self.readonly_injected += 1
+                            self.readonly_event.set()
                             client_writer.write(
                                 b"-READONLY You can't write against a read only replica.\r\n"
                             )
@@ -345,7 +349,8 @@ async def test_from_sentinel_worker_recovers_across_master_failover_without_losi
             # 3) Script cache flushed on promoted master (NOSCRIPT -> SCRIPT LOAD recovery).
             # 4) Sentinel switches master to failover_proxy.
             primary_proxy.readonly_after_commands = primary_proxy.commands_seen
-            await asyncio.sleep(0.05)
+            await asyncio.wait_for(primary_proxy.readonly_event.wait(), timeout=2.0)
+            assert primary_proxy.readonly_injected >= 1
             sentinel.master_flags = "master,s_down,o_down"
             primary_proxy.accepting = False
             await primary_proxy.drop_connections()

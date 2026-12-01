@@ -524,3 +524,41 @@ async def test_sqlite_observe_queue_handles_missing_queue_controls_table(
     finally:
         await observer.close()
 
+
+@pytest.mark.asyncio
+async def test_queue_full_error_emits_backpressure_metric(
+    make_broker: Callable[..., Broker],
+) -> None:
+    recorded: list[tuple[str, float, dict[str, Any]]] = []
+
+    class _MetricRecorder:
+        async def increment(self, name: str, value: float = 1, **labels: Any) -> None:
+            recorded.append((name, float(value), dict(labels)))
+
+        async def observe(self, name: str, value: float, **labels: Any) -> None:
+            recorded.append((name, float(value), dict(labels)))
+
+    broker = make_broker(
+        queues={"jobs": QueueConfig(max_queue_size=1)},
+        metrics=_MetricRecorder(),
+    )
+    async with broker:
+        await broker.submit(queue="jobs", payload={"n": 1})
+        with pytest.raises(QueueFullError):
+            await broker.submit(queue="jobs", payload={"n": 2})
+        with pytest.raises(QueueFullError):
+            await broker.submit_many(
+                [SubmitRequest(queue="jobs", payload={"n": 3})], atomic=True
+            )
+
+        queue_full_metrics = [
+            (val, labels)
+            for name, val, labels in recorded
+            if name == "queue_full_total"
+        ]
+        assert len(queue_full_metrics) == 2
+        assert all(
+            val == 1.0 and labels == {"queue": "jobs"}
+            for val, labels in queue_full_metrics
+        )
+

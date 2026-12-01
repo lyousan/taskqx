@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import sqlite3
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -58,6 +59,15 @@ async def sqlite_transaction(
                     pass
             rollback_task.result()
         raise
+    finally:
+        close_task = asyncio.create_task(cursor.close())
+        while not close_task.done():
+            try:
+                await asyncio.shield(close_task)
+            except asyncio.CancelledError:
+                pass
+        with contextlib.suppress(Exception):
+            close_task.result()
 
 
 async def apply_sqlite_migrations(

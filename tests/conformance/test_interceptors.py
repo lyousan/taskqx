@@ -1058,3 +1058,92 @@ async def test_submit_interceptor_runs_after_parameter_validation_and_before_ser
         assert persisted2 is not None and persisted2.metadata == {"enriched": True}
     finally:
         await _close_broker(broker, namespace)
+
+
+@pytest.mark.asyncio
+async def test_around_handle_swallowing_timeout_cannot_forge_ack(
+    tmp_path: Path,
+) -> None:
+    broker = SQLiteBroker(tmp_path / "timeout-swallow.db")
+    await broker.start()
+    try:
+        async def swallowing_interceptor(
+            _ctx: HandleContext, call_next: HandleNext
+        ) -> None:
+            try:
+                await call_next()
+            except HandlerTimeoutError:
+                return
+
+        broker.middleware.add_around_handle(swallowing_interceptor)
+        await broker.submit(queue="jobs", payload={"task": "hang"}, max_attempts=1)
+
+        async def hanging_handler(_msg: TaskMessage) -> None:
+            await asyncio.sleep(5.0)
+
+        worker = broker.worker(
+            "jobs",
+            hanging_handler,
+            concurrency=1,
+            handler_timeout=0.03,
+            retry_policy=RetryPolicy(max_attempts=1),
+            options=ConsumerOptions(lease_seconds=1.0, poll_interval=0.002),
+        )
+        await worker.start()
+        try:
+            for _ in range(300):
+                if (await broker.inspect("jobs")).dead_letters == 1:
+                    break
+                await asyncio.sleep(0.005)
+        finally:
+            await worker.close()
+
+        stats = await broker.inspect("jobs")
+        assert stats.acked_total == 0
+        assert stats.dead_letters == 1
+    finally:
+        await broker.close()
+
+
+@pytest.mark.asyncio
+async def test_around_handle_rejects_duplicate_call_next(tmp_path: Path) -> None:
+    broker = SQLiteBroker(tmp_path / "double-call-next.db")
+    await broker.start()
+    try:
+        handler_calls = 0
+
+        async def double_calling_interceptor(
+            _ctx: HandleContext, call_next: HandleNext
+        ) -> None:
+            await call_next()
+            await call_next()
+
+        broker.middleware.add_around_handle(double_calling_interceptor)
+        await broker.submit(queue="jobs", payload={"task": "once"}, max_attempts=1)
+
+        async def handler(_msg: TaskMessage) -> None:
+            nonlocal handler_calls
+            handler_calls += 1
+
+        worker = broker.worker(
+            "jobs",
+            handler,
+            concurrency=1,
+            retry_policy=RetryPolicy(max_attempts=1),
+            options=ConsumerOptions(lease_seconds=1.0, poll_interval=0.002),
+        )
+        await worker.start()
+        try:
+            for _ in range(300):
+                if (await broker.inspect("jobs")).dead_letters == 1:
+                    break
+                await asyncio.sleep(0.005)
+        finally:
+            await worker.close()
+
+        assert handler_calls == 1
+        stats = await broker.inspect("jobs")
+        assert stats.acked_total == 0
+        assert stats.dead_letters == 1
+    finally:
+        await broker.close()

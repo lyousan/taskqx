@@ -561,12 +561,28 @@ async def test_cluster_scan_handles_mapping_cursors_from_cluster_clients() -> No
     raw = Redis.from_url("redis://127.0.0.1:6379/2", decode_responses=True)
 
     class _ClusterScanProxy(CrossSlotEnforcingProxy):
-        async def scan(self, cursor: int = 0, **kwargs: Any) -> tuple[dict[str, int], list[str]]:
-            next_cursor, batch = await self._client.scan(cursor=cursor, **kwargs)
-            return {"node-0": int(next_cursor)}, list(batch)
+        def __init__(self, client: Any) -> None:
+            super().__init__(client)
+            self.scan_calls = 0
 
+        async def scan(
+            self, cursor: int = 0, **kwargs: Any
+        ) -> tuple[dict[str, int], list[str]]:
+            self.scan_calls += 1
+            match = kwargs.get("match")
+            all_keys = sorted(
+                [key async for key in self._client.scan_iter(match=match)]
+            )
+            mid = max(1, len(all_keys) // 2)
+            if cursor == 0 and len(all_keys) > mid:
+                return {"node-0": 1}, all_keys[:mid]
+            if cursor == 1:
+                return {"node-0": 0}, all_keys[mid:]
+            return {"node-0": 0}, all_keys
+
+    scan_proxy = _ClusterScanProxy(raw)
     broker = RedisBroker(
-        _ClusterScanProxy(raw),
+        scan_proxy,
         namespace=namespace,
         cluster_mode=True,
         pending_recovery_seconds=0.0,
@@ -579,7 +595,9 @@ async def test_cluster_scan_handles_mapping_cursors_from_cluster_clients() -> No
         assert len(page.items) == 2
         full = await broker.list_messages("jobs", limit=10)
         assert len(full.items) == 4
+        calls_before_delete = scan_proxy.scan_calls
         assert await broker.admin.delete_queue("jobs") == 4
+        assert scan_proxy.scan_calls - calls_before_delete >= 2
     finally:
         await broker.close()
         await cleanup_redis_namespaces([namespace])

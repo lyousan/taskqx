@@ -331,6 +331,10 @@ class SQLiteBroker:
             "CREATE INDEX IF NOT EXISTS idx_messages_cleanup "
             "ON messages(queue, status, cleanup_at)"
         )
+        await self._connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_messages_delayed "
+            "ON messages(status, available_at)"
+        )
         await self._connection.commit()
         await apply_sqlite_migrations(self._connection)
 
@@ -991,10 +995,12 @@ class SQLiteBroker:
     ) -> tuple[int, list[_MaintenanceEvent]]:
         return await self._maintenance.maintain(cursor, now, queue, inline=inline)
 
-    async def maintain(self, queue: str | None = None) -> int:
+    async def maintain(
+        self, queue: str | None = None, *, batch_size: int | None = None
+    ) -> int:
         """按需运行维护；生产部署可周期性调用此方法。"""
 
-        return await self._maintenance.run(queue)
+        return await self._maintenance.run(queue, batch_size=batch_size)
 
     async def cleanup(
         self, queue: str | None = None, *, limit: int | None = None

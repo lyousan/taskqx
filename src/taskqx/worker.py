@@ -667,7 +667,12 @@ class TaskWorker:
             pending = [task for task in self._tasks if task is not current]
             if pending:
                 if timeout_seconds is None:
-                    await asyncio.gather(*pending)
+                    results = await asyncio.gather(*pending, return_exceptions=True)
+                    for result in results:
+                        if isinstance(result, BaseException) and not isinstance(
+                            result, asyncio.CancelledError
+                        ):
+                            raise result
                 else:
                     done, not_done = await asyncio.wait(
                         pending, timeout=timeout_seconds
@@ -798,14 +803,18 @@ class TaskWorker:
             while not self._closed:
                 now = time.monotonic()
                 eligible: list[str] = []
+                recovered: list[str] = []
                 for q in self._queues:
                     retry_at = self._backoff_until.get(q)
                     if retry_at is None or now >= retry_at:
                         if retry_at is not None:
                             self._backoff_until.pop(q, None)
-                            self._scheduler.on_recovered(q, eligible or self._queues)
+                            recovered.append(q)
                         eligible.append(q)
+                for q in recovered:
+                    self._scheduler.on_recovered(q, eligible)
 
+                unclaimable_ready_queues: set[str] = set()
                 if eligible:
                     order = self._scheduler.candidate_order(eligible)
                     missed: list[str] = []
@@ -828,13 +837,18 @@ class TaskWorker:
                             self._scheduler.record_outcome(queue_name, missed, order)
                             return delivery
                         missed.append(queue_name)
+                        reader = self._queue_readers.get(queue_name)
+                        if reader is not None and reader.has_ready_entries():
+                            unclaimable_ready_queues.add(queue_name)
 
                 if self._closed:
                     return None
-                await self._wait_for_work()
+                await self._wait_for_work(frozenset(unclaimable_ready_queues))
             return None
 
-    async def _wait_for_work(self) -> None:
+    async def _wait_for_work(
+        self, unclaimable_ready_queues: frozenset[str] = frozenset()
+    ) -> None:
         now = time.monotonic()
         eligible = [
             q
@@ -854,16 +868,39 @@ class TaskWorker:
             (q, self._queue_readers[q]) for q in eligible if q in self._queue_readers
         ]
         if len(eligible_readers) == len(eligible):
-            if any(reader.has_ready_entries() for _, reader in eligible_readers):
+            if any(
+                reader.has_ready_entries()
+                for q, reader in eligible_readers
+                if q not in unclaimable_ready_queues
+            ):
+                return
+            waitable_readers = [
+                (q, reader)
+                for q, reader in eligible_readers
+                if q not in unclaimable_ready_queues
+            ]
+            wait_timeout = timeout
+            if unclaimable_ready_queues:
+                throttle_wait = max(self._options.poll_interval, 0.02)
+                wait_timeout = (
+                    throttle_wait
+                    if wait_timeout is None
+                    else min(wait_timeout, throttle_wait)
+                )
+            if not waitable_readers:
+                if wait_timeout is not None and wait_timeout > 0:
+                    await self._sleep_until_stopped(wait_timeout)
+                elif not self._closed:
+                    await asyncio.sleep(0)
                 return
             stop_task = asyncio.create_task(self._stop_event.wait())
             wait_tasks = {
                 q: asyncio.create_task(reader.wait_ready())
-                for q, reader in eligible_readers
+                for q, reader in waitable_readers
             }
             all_tasks: set[asyncio.Task[Any]] = {stop_task, *wait_tasks.values()}
             done, pending = await asyncio.wait(
-                all_tasks, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+                all_tasks, timeout=wait_timeout, return_when=asyncio.FIRST_COMPLETED
             )
             for task in pending:
                 if not task.done():
@@ -948,8 +985,10 @@ class TaskWorker:
                 except PayloadDecodingError as exc:
                     decode_error = exc
 
+            timed_out_exc: HandlerTimeoutError | None = None
+
             async def _invoke_inner() -> None:
-                nonlocal handler_task
+                nonlocal handler_task, timed_out_exc
                 if decode_error is not None:
                     raise decode_error
                 handler_task = asyncio.create_task(self._invoke_handler(message))
@@ -966,6 +1005,7 @@ class TaskWorker:
                         timeout_exc = HandlerTimeoutError(
                             f"handler exceeded timeout of {handler_timeout:g}s"
                         )
+                        timed_out_exc = timeout_exc
                         self._log_failure(
                             logging.WARNING,
                             "taskqx handler timed out",
@@ -992,6 +1032,8 @@ class TaskWorker:
                     lease_until=delivery.lease_until,
                 )
                 await run_around_handle(interceptors, context, _invoke_inner)
+                if timed_out_exc is not None:
+                    raise timed_out_exc
         except asyncio.CancelledError:
             await self._cancel_handler_task(handler_task)
             # 不在取消路径中伪造 ACK/Retry；后端会在 lease 到期后恢复消息。

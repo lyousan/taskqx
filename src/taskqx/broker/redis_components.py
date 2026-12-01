@@ -418,7 +418,7 @@ class RedisConsumer:
                 )
                 if delivery is not None:
                     return delivery
-                if throttled_reason == "max_concurrency":
+                if throttled_reason in ("paused", "max_concurrency"):
                     return None
         return await self._single_shot_claim()
 

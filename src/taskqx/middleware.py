@@ -126,7 +126,16 @@ async def run_around_handle(
             current_interceptor: AroundHandleInterceptor = interceptor,
             downstream: HandleNext = next_call,
         ) -> None:
-            result = current_interceptor(context, downstream)
+            called = False
+
+            async def _guarded_downstream() -> None:
+                nonlocal called
+                if called:
+                    raise ValidationError("around_handle 拦截器不得重复调用 call_next()")
+                called = True
+                await downstream()
+
+            result = current_interceptor(context, _guarded_downstream)
             if inspect.isawaitable(result):
                 await result
 

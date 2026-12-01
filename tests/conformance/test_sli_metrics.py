@@ -216,6 +216,7 @@ async def test_worker_in_flight_gauge_balanced_across_normal_error_timeout_lease
     assert in_flight_after_normal[-1] == (0.0, {"queue": "jobs"})
 
     # 2. Handler errors (RetryableError + RejectMessage) & HandlerTimeoutError.
+    before_err_count = len(in_flight_after_normal)
     worker_err = broker.worker(
         "jobs",
         handler,
@@ -233,15 +234,19 @@ async def test_worker_in_flight_gauge_balanced_across_normal_error_timeout_lease
             if (await broker.inspect("jobs")).dead_letters == 3:
                 break
             await asyncio.sleep(0.005)
+        assert (await broker.inspect("jobs")).dead_letters == 3
     finally:
         await worker_err.close()
 
     in_flight_after_errors = [
         value for name, value, _ in metrics.gauges if name == "worker_in_flight"
     ]
+    assert len(in_flight_after_errors) > before_err_count
+    assert 1.0 in in_flight_after_errors[before_err_count:]
     assert in_flight_after_errors[-1] == 0.0
 
     # 3. LeaseLostError during terminal ack.
+    before_lease_count = len(in_flight_after_errors)
     worker_lease = broker.worker(
         "jobs",
         handler,
@@ -256,12 +261,17 @@ async def test_worker_in_flight_gauge_balanced_across_normal_error_timeout_lease
             if (await broker.inspect("jobs")).acked_total == 3:
                 break
             await asyncio.sleep(0.005)
+        assert (await broker.inspect("jobs")).acked_total == 3
+        assert lease_lost_attempts >= 2
     finally:
         await worker_lease.close()
 
-    assert [
+    in_flight_after_lease = [
         value for name, value, _ in metrics.gauges if name == "worker_in_flight"
-    ][-1] == 0.0
+    ]
+    assert len(in_flight_after_lease) > before_lease_count
+    assert 1.0 in in_flight_after_lease[before_lease_count:]
+    assert in_flight_after_lease[-1] == 0.0
 
     # 4. External asyncio.CancelledError while handler is active.
     runner = asyncio.create_task(

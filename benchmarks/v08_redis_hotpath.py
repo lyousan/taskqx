@@ -135,6 +135,17 @@ async def _measure_drain(
     inline_maintenance_interval: float | timedelta = timedelta(milliseconds=50),
     use_worker: bool = True,
 ) -> dict[str, float]:
+    done = asyncio.Event()
+    acked = 0
+
+    class _AckCounterSink:
+        async def emit(self, event: Any) -> None:
+            nonlocal acked
+            if getattr(event, "event_name", None) == "acked":
+                acked += 1
+                if acked >= count:
+                    done.set()
+
     broker = RedisBroker(
         proxy,
         namespace=namespace,
@@ -142,6 +153,7 @@ async def _measure_drain(
         inline_maintenance=inline_maintenance,
         inline_maintenance_interval=inline_maintenance_interval,
         blocking_read_timeout=timedelta(seconds=5),
+        event_sink=_AckCounterSink() if use_worker else None,
     )
     await broker.start()
     await broker.submit_many(
@@ -150,14 +162,8 @@ async def _measure_drain(
     proxy.reset()
     started = time.perf_counter()
     if use_worker:
-        done = asyncio.Event()
-        processed = 0
-
         async def handler(_msg: TaskMessage) -> None:
-            nonlocal processed
-            processed += 1
-            if processed == count:
-                done.set()
+            return None
 
         worker = broker.worker(queue, handler, concurrency=concurrency)
         await worker.start()

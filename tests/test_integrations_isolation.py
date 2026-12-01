@@ -7,8 +7,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-import pytest
-
 _SRC_DIR = str(Path(__file__).resolve().parents[1] / "src")
 
 
@@ -115,4 +113,3 @@ for stmt in (
 """
     )
     assert proc.returncode == 0, proc.stderr
-    assert pytest is not None

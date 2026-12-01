@@ -67,9 +67,11 @@ class RedisStateMachine:
             )
             if delivery is not None:
                 return delivery
-            if throttled_reason == "rate_limit" and next_top:
-                continue
-            return None
+            if throttled_reason in ("paused", "max_concurrency"):
+                return None
+            if throttled_reason == "rate_limit" and not next_top:
+                return None
+            continue
         return None
 
     async def claim_entry_outcome(
@@ -160,6 +162,9 @@ class RedisStateMachine:
                         target_id = next_top or trigger_message_id
                         continue
                     status = -1
+                    break
+                if status == -2:
+                    last_throttled_reason = "paused"
                     break
                 if status == -3:
                     if next_entry:

@@ -686,28 +686,6 @@ def test_set_queue_paused_call_layout_and_script_contract() -> None:
     assert "HGET" in SET_QUEUE_PAUSED and "HSET" in SET_QUEUE_PAUSED
 
 
-class _ClusterKeyspace:
-    _cluster_mode = True
-
-    def _tag(self, queue: str) -> str:
-        return f"{{ns:queue:{queue}}}"
-
-    def _message_key(self, queue: str, message_id: str) -> str:
-        return f"{self._tag(queue)}:message:{message_id}"
-
-    def _queue_key(self, queue: str, kind: str) -> str:
-        return f"{self._tag(queue)}:{kind}"
-
-    def _dedup_key(self, scope: str, key: str, *, queue: str) -> str:
-        return f"{self._tag(queue)}:dedup:{scope}:{key}"
-
-    def _message_index_key(self) -> str:
-        return "ns:message-index"
-
-    def _group_name(self) -> str:
-        return "taskqx"
-
-
 def _cluster_submission(queue: str, message_id: str) -> PreparedSubmission:
     return PreparedSubmission(
         message_id,
@@ -744,7 +722,9 @@ def test_redis_cluster_slot_matches_crc16_vectors() -> None:
 def test_every_cluster_single_queue_script_call_maps_all_keys_to_one_slot(
     queue: str,
 ) -> None:
-    backend = _ClusterKeyspace()
+    from taskqx import RedisBroker
+
+    backend = RedisBroker(object(), namespace="ns", cluster_mode=True)
     expected_slot = redis_cluster_slot(f"ns:queue:{queue}")
     assert 0 <= expected_slot < 16384
 
@@ -966,7 +946,9 @@ def test_every_cluster_single_queue_script_call_maps_all_keys_to_one_slot(
 
 
 def test_cluster_script_builders_reject_cross_queue_atomic_calls() -> None:
-    backend = _ClusterKeyspace()
+    from taskqx import RedisBroker
+
+    backend = RedisBroker(object(), namespace="ns", cluster_mode=True)
     with pytest.raises(UnsupportedCapabilityError, match="Cluster"):
         batch_submit_call(
             backend,

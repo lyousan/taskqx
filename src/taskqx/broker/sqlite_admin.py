@@ -610,9 +610,7 @@ class SQLiteAdmin:
         await self._broker.start()
         async with self._broker._lock:
             assert self._broker._connection is not None
-            async with sqlite_transaction(
-                self._broker._connection, immediate=False
-            ) as cursor:
+            async with sqlite_transaction(self._broker._connection) as cursor:
                 row = await (
                     await cursor.execute(
                         "SELECT COUNT(*) FROM messages WHERE queue=?", (queue,)
